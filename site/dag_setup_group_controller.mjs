@@ -1,6 +1,7 @@
 import { isDagDisplayGroup } from "./dag_network_controller.mjs";
 import * as groupListModel from "./dag_group_list.mjs";
 import * as searchModel from "./dag_search.mjs";
+import { filterSavedSplits } from "./previous_split_candidates.mjs";
 import * as workflow from "./dag_workflow.mjs";
 import { h, replaceChildren } from "./dom_builder.mjs";
 import { excludeButton, excludedConcepts, exclusionNote, restoreList } from "./concept_exclusion_ui.mjs";
@@ -505,8 +506,8 @@ export function createDagSetupGroupController({
       .map(detail => detail.dataset.groupId));
     loadPreviousSplits();
     const groups = searchFocusGroups(query).filter(({ group }) => !exclude.has(group.group_id));
-    const previous = previousSplits(pick?.role || "candidate").filter(item => !groups.some(({ group }) => group.group_id === item.group_id)
-      && (!query || normalized(`${item.name} ${item.description || ""} ${(item.source_labels || []).join(" ")}`).includes(query)));
+    const previous = filterSavedSplits(previousSplits(pick?.role || "candidate"), { query })
+      .filter(item => !groups.some(({ group }) => group.group_id === item.group_id));
     container.hidden = false;
     const row = ({ group, variableMatch }) => {
       const label = group.label || group.group_id;

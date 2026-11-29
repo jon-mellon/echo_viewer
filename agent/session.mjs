@@ -14,7 +14,8 @@ import { validateGroupingSchema } from "../site/data_validation.mjs";
 import { canonicalizeWorkingSchema, publishWorkingSchema } from "../site/dag_publication_core.mjs";
 import { agentDataSelection } from "./default_data.mjs";
 import { publicationPermalink } from "../site/published_schema_loader.mjs";
-import { browsePublishedSplits, loadPublishedSplitMembership } from "../site/published_split_browser.mjs";
+import { browsePublishedSplits, listOwnPublishedSplits, loadPublishedSplitMembership } from "../site/published_split_browser.mjs";
+import { filterSavedSplits } from "../site/previous_split_candidates.mjs";
 import { JEV_BATCH_SIZE, JEV_TEST_SIZE, cappedKeyStatus, randomSampleIds,
   jevRecords, jevRequest, jevResults, openRouterJson, parseJevPricing,
   jevRequestSizes, estimatedJevCharge } from "../site/definition_jev_core.mjs";
@@ -83,6 +84,17 @@ export class EchoAgentSession {
     }
     return browsePublishedSplits(ids, null, { storage: this.ownerStorage(),
       ...(this.publishedSplitFetch ? { fetchImpl: this.publishedSplitFetch } : {}) });
+  }
+  async searchSavedSplits({ query = "", sourceGroupIds = [] }) {
+    if ((!query.trim() && !sourceGroupIds.length) || sourceGroupIds.some(id => !ownGroup(this.schema, id))) {
+      throw new Error("Search by text or select existing source groups.");
+    }
+    const rows = await listOwnPublishedSplits({ storage: this.ownerStorage(), fetchImpl: this.publishedSplitFetch });
+    const current = new Set(this.schema.groups.map(group => group.group_id));
+    return filterSavedSplits(rows, { query, sourceGroupIds })
+      .filter(row => row.source_group_ids.every(id => current.has(id)))
+      .map(({ publication_id, group_id, split_id, name, description, source_group_ids, source_labels }) =>
+        ({ publication_id, group_id, split_id, name, description, source_group_ids, source_labels }));
   }
   async applyPublishedSplit({ sourceGroupIds, publicationId, groupId, newGroupId, residualLabels,
     role = "candidate", edit = false }) {

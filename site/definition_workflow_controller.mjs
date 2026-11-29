@@ -3,7 +3,7 @@ import * as projectOps from "./dag_project.mjs";
 import { createDefinitionWorkflowPresenter } from "./definition_workflow_presenter.mjs";
 import { createDefinitionJevAssist } from "./definition_jev_assist.mjs";
 import { listOwnPublishedSplits, loadPublishedSplitMembership } from "./published_split_browser.mjs";
-import { eligiblePreviousSplits, projectWithoutRoleSplit, previousSplitsForRole } from "./previous_split_candidates.mjs";
+import { eligiblePreviousSplits, filterSavedSplits, projectWithoutRoleSplit, previousSplitsForRole } from "./previous_split_candidates.mjs";
 
 export function createDefinitionWorkflowController({ state, elements: els, activeGroup, clusterRep,
   invalidateVisibleCaches, renderAll, groupById, persistProjectLocally, getReturnUrl = () => location.href,
@@ -36,7 +36,7 @@ export function createDefinitionWorkflowController({ state, elements: els, activ
         rows.push(...previousSplitsForRole(loaded.flatMap(result => result.status === "fulfilled" ? [result.value] : []), state.project, state.definitionDraft.role,
           selectedGroupForRole(state.definitionDraft.role)));
       }
-      const matching = rows.filter(row => ids.every(id => row.source_group_ids?.includes(id)));
+      const matching = filterSavedSplits(rows, { sourceGroupIds: ids });
       if (revision !== browseRevision || state.definitionDraft?.step !== "sources") return;
       browseState.rows = matching;
     } catch (error) {

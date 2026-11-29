@@ -74,6 +74,8 @@ export function createEchoTools({ getSession, setSession }) {
       ["sourceGroupIds", "newGroupId", "newLabel", "newDescription", "residualLabels", "newVariableIds"]), a => session().split(a)),
     define("echo_browse_published_splits", "Find approved published splits for exact source groups. Review their names and descriptions before using Jev to classify a new split.",
       obj({ sourceGroupIds: strings }, ["sourceGroupIds"]), a => session().browseSplits(a)),
+    define("echo_search_saved_splits", "Find published splits by name, definition, or source labels. A result can include additional source groups. Use the full returned source-group list when applying it.",
+      obj({ query: str, sourceGroupIds: strings }), a => session().searchSavedSplits(a)),
     define("echo_apply_published_split", "Apply a chosen approved split after verifying its published membership file against the current source assignments.",
       obj({ sourceGroupIds: strings, publicationId: str, groupId: str, newGroupId: str,
         residualLabels: { type: "object" }, role: str, edit: bool },

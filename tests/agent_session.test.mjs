@@ -103,6 +103,39 @@ test("agent checks approved published splits before Jev and can apply a selected
   assert.deepEqual(session.schema.groups.find(group => group.group_id === "source").variable_ids, ["s2", "s3"]);
 });
 
+test("saved split search finds text and partial sources before loading membership", async () => {
+  const session = await fixture();
+  const owner = "00000000-0000-4000-8000-000000000001";
+  const publication = { id: "00000000-0000-4000-8000-000000000002", owner_id: owner,
+    storage_prefix: "owner/search-fixture", created_at: "2026-11-05T00:00:00Z" };
+  const saved = { group_id: "burnout", label: "Occupational burnout",
+    description: "Work-related emotional exhaustion and other burnout measures.", source: "user_split",
+    provenance: { operation: "split_categories", source_group_ids: ["source", "dv"] }, variable_ids: ["s1"] };
+  const files = await writeGroupingSchemaFolder({ schema_version: GROUPING_FORMAT_VERSION,
+    membership_unit: GROUPING_MEMBERSHIP_UNIT, grouping_set_id: "fixture", label: "Fixture",
+    groups: [saved, { group_id: "source", label: "Mental health", variable_ids: ["s2"] },
+      { group_id: "dv", label: "Work characteristics", variable_ids: ["d"] }] });
+  const seen = [];
+  session.ownerStorage = () => ({ getItem: () => `${owner}.${"a".repeat(64)}` });
+  session.publishedSplitFetch = async url => {
+    const path = new URL(url).pathname;
+    seen.push(path);
+    if (path === "/v1/owners/publications") return Response.json([publication]);
+    const file = files.get(path.split(`/${publication.storage_prefix}/`)[1]);
+    return new Response(file, { status: file ? 200 : 404 });
+  };
+  const tools = createEchoTools({ getSession: () => session });
+  const search = tools.find(tool => tool.name === "echo_search_saved_splits");
+  const [match] = await search.run({ query: " emotional exhaustion ", sourceGroupIds: ["source"] });
+  assert.deepEqual(match.source_group_ids, ["source", "dv"]);
+  assert.equal(match.description, saved.description);
+  assert.deepEqual(await search.run({ query: "work characteristics" }), [match]);
+  assert.deepEqual(await search.run({ sourceGroupIds: ["iv"] }), []);
+  assert.deepEqual(await tools.find(tool => tool.name === "echo_browse_published_splits").run({ sourceGroupIds: ["source"] }), []);
+  assert.ok(!seen.some(path => path.includes("/memberships/")));
+  assert.equal(session.summary().revision, 0);
+});
+
 test("retained finding reviews and every confounder status keep local open reasons", async () => {
   const session = await fixture();
   await session.setAnchors({ ivId: "iv", dvId: "dv" });

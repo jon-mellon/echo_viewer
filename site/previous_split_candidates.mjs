@@ -1,5 +1,11 @@
 import { customVariableContext, deleteSplitCategories } from "./dag_project.mjs";
 
+export function filterSavedSplits(rows, { query = "", sourceGroupIds = [] } = {}) {
+  const text = query.trim().toLowerCase();
+  return rows.filter(row => sourceGroupIds.every(id => row.source_group_ids?.includes(id))
+    && (!text || `${row.name} ${row.description || ""} ${(row.source_labels || []).join(" ")}`.toLowerCase().includes(text)));
+}
+
 /** A preview only: the live schema is changed when the replacement is saved. */
 export function projectWithoutRoleSplit(project, role, expectedGroupId = null) {
   const id = role === "candidate" ? expectedGroupId : project?.[`${role}_group_id`];
