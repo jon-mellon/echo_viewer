@@ -26,3 +26,5 @@ profile-results-explore-mobile/
 profile-results-review/
 profile-results-review-mobile/
 .cache/
+/.claude/worktrees
+/.worktrees
