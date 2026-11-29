@@ -1,3 +1,5 @@
+import { CONFOUNDER_STATUSES } from "./confounder_status.mjs";
+
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function isRecord(value) {
@@ -111,14 +113,27 @@ export function validateGroupingSchema(schema) {
       }
     }
   }
-  if (Object.hasOwn(schema, "finding_decisions")) {
-    if (!isRecord(schema.finding_decisions)) throw new Error("Grouping schema.finding_decisions must be an object.");
-    for (const [rawId, decision] of Object.entries(schema.finding_decisions)) {
+  if (Object.hasOwn(schema, "study_estimate")) {
+    const estimate = schema.study_estimate;
+    if (!isRecord(estimate) || !["paperId", "specification", "ivId", "dvId"].every(key =>
+      typeof estimate[key] === "string" && estimate[key].trim()) || estimate.ivId === estimate.dvId
+      || !Number.isInteger(estimate.maxPathLength) || estimate.maxPathLength < 1 || estimate.maxPathLength > 99
+      || (estimate.conditionedGroupIds !== undefined && (!Array.isArray(estimate.conditionedGroupIds)
+        || estimate.conditionedGroupIds.some(id => typeof id !== "string" || !id.trim() || [estimate.ivId, estimate.dvId].includes(id))))
+      || (estimate.instrumentId != null && (typeof estimate.instrumentId !== "string"
+        || !estimate.instrumentId.trim() || [estimate.ivId, estimate.dvId].includes(estimate.instrumentId)))) {
+      throw new Error("Invalid study estimate.");
+    }
+  }
+  for (const field of ["finding_decisions", "study_finding_decisions"]) {
+    if (!Object.hasOwn(schema, field)) continue;
+    if (!isRecord(schema[field])) throw new Error(`Grouping schema.${field} must be an object.`);
+    for (const [rawId, decision] of Object.entries(schema[field])) {
       if (!rawId || !isRecord(decision) || decision.display_status !== "excluded") {
         throw new Error(`Invalid claim decision for ${rawId}.`);
       }
       if (Object.hasOwn(decision, "reason_code")
-        && !["not_relevant_to_target_population", "concept_miscategorized", "other"].includes(decision.reason_code)) {
+        && !["not_relevant_to_target_population", "not_relevant_to_focal_contrast", "concept_miscategorized", "other"].includes(decision.reason_code)) {
         throw new Error(`Invalid claim exclusion reason for ${rawId}.`);
       }
       if (Object.hasOwn(decision, "reason_text") && typeof decision.reason_text !== "string") {
@@ -140,7 +155,7 @@ export function validateGroupingSchema(schema) {
     }
   }
   for (const [field, noun, allowed] of [
-    ["confounder_statuses", "confounder", ["subsumed_into_iv_definition", "subsumed_into_dv_definition", "unaddressed", "explicitly_controlled", "accounted_for_by_design", "other", "causes_y_only_via_x", "not_in_minimal_adjustment_set", "removed_other"]],
+    ["confounder_statuses", "confounder", [...Object.keys(CONFOUNDER_STATUSES), "other"]],
     ["collider_statuses", "collider", ["unaddressed", "not_conditioned_on", "conditioned_by_design", "other"]],
     ["exclusion_statuses", "exclusion restriction", ["unaddressed", "explicitly_controlled", "instrument_only_via_x", "variable_only_via_x", "removed_other"]],
   ]) {

@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { EchoAgentSession } from "../agent/session.mjs";
-import { confounderKey } from "../site/confounder_status.mjs";
+import { confounderKey, confounderRows, publicConfounderStatuses } from "../site/confounder_status.mjs";
 import { createEchoTools } from "../agent/tools.mjs";
 import { jevRequest, jevResults } from "../site/definition_jev_core.mjs";
 import { publicationPermalink } from "../site/published_schema_loader.mjs";
+import { canonicalizeWorkingSchema } from "../site/dag_publication_core.mjs";
 import { writeGroupingSchemaFolder } from "../site/grouping_schema_writer.mjs";
 import { GROUPING_FORMAT_VERSION, GROUPING_MEMBERSHIP_UNIT } from "../site/app_contracts.mjs";
+import { fakePublishService } from "./support/fake_publish_service.mjs";
 
 const baseSchema = {
   schema_version: "groupings-v3", grouping_set_id: "fixture", label: "Fixture", description: "Test",
@@ -67,6 +69,28 @@ test("Jev's local and browser paths share request and answer semantics", () => {
     [{ id: "a", label: "A", side: "new", confidence: 0.7 }]);
 });
 
+test("candidate split partitions retained evidence before mutating, including through Jev", async () => {
+  const session = await fixture();
+  const tools = createEchoTools({ getSession: () => session, setSession: () => {} });
+  const manual = tools.find(tool => tool.name === "echo_split");
+  const jev = tools.find(tool => tool.name === "echo_jev_apply_split");
+  const options = { newGroupId: "new", newLabel: "New",
+    newDescription: "Source member selected for this test split.",
+    residualLabels: { source: "Other source" },
+    candidateEvidence: [{ sourceGroupId: "source", variableIds: ["s1", "s2"] }] };
+  await assert.rejects(manual.run({ ...options, sourceGroupIds: ["source"], newVariableIds: ["s3"] }),
+    /move none of the retained findings.*Keep the current status/);
+  session.record.jev = { sourceGroupIds: ["source"], fullComplete: true,
+    test: [{ id: "s1", side: "new" }], full: [{ id: "s2", side: "new" }] };
+  await assert.rejects(jev.run(options), /move the entire retained fork together/);
+  assert.equal(session.summary().revision, 0);
+  assert.deepEqual(session.schema, baseSchema);
+  assert.equal(session.record.jev.fullComplete, true);
+  session.record.jev.full[0].side = "leftover";
+  await jev.run(options);
+  assert.deepEqual(session.schema.groups.find(group => group.group_id === "new").variable_ids, ["s1"]);
+});
+
 test("agent checks approved published splits before Jev and can apply a selected split", async () => {
   const session = await fixture();
   const published = { group_id: "published", label: "School outcomes",
@@ -96,8 +120,19 @@ test("agent checks approved published splits before Jev and can apply a selected
   assert.equal((await estimate.run({ sourceGroupIds: ["source"],
     description: "Educational outcomes" })).phase, "published_lookup");
   const apply = tools.find(tool => tool.name === "echo_apply_published_split");
-  await apply.run({ sourceGroupIds: ["source"], publicationId: "publication", groupId: "published",
-    newGroupId: "school", residualLabels: { source: "Other source" } });
+  const revision = session.summary().revision;
+  const options = { sourceGroupIds: ["source"], publicationId: "publication", groupId: "published",
+    newGroupId: "school", residualLabels: { source: "Other source" } };
+  await assert.rejects(apply.run({ ...options, requiredVariableIds: ["s2"] }), /omits the focal variable/);
+  await assert.rejects(apply.run({ ...options,
+    candidateEvidence: [{ sourceGroupId: "source", variableIds: ["s2", "s3"] }] }),
+    /move none of the retained findings/);
+  await assert.rejects(apply.run({ ...options,
+    candidateEvidence: [{ sourceGroupId: "source", variableIds: ["s1"] }] }),
+    /move the entire retained fork together/);
+  assert.equal(session.summary().revision, revision);
+  await apply.run({ ...options, requiredVariableIds: ["s1", "s2"],
+    candidateEvidence: [{ sourceGroupId: "source", variableIds: ["s1", "s2"] }] });
   assert.deepEqual(session.schema.groups.find(group => group.group_id === "school").variable_ids, ["s1"]);
   assert.equal(session.schema.groups.find(group => group.group_id === "school").description, published.description);
   assert.deepEqual(session.schema.groups.find(group => group.group_id === "source").variable_ids, ["s2", "s3"]);
@@ -280,4 +315,141 @@ test("definition-overlap dispositions survive agent status recording and schema 
     assert.equal(Object.values(session.schema.confounder_statuses)[0].status, status);
     validateGroupingSchema(session.schema);
   }
+});
+
+test("the agent can record insufficient shared-cause evidence with a private rationale", async () => {
+  const session = await fixture();
+  await session.setAnchors({ ivId: "iv", dvId: "dv" });
+  const tools = createEchoTools({ getSession: () => session, setSession: () => {} });
+  const tool = tools.find(tool => tool.name === "echo_set_confounder_status");
+  const status = "insufficient_evidence_of_shared_cause";
+  const text = "Misinformation beliefs support the exposure link and economic beliefs support the outcome link.";
+
+  assert.ok(tool.inputSchema.properties.status.enum.includes(status));
+  assert.throws(() => tool.run({ groupId: "source", status, text }), /echo_set_estimate/);
+  await tool.run({ groupId: "source", status, text, graphOnly: true });
+
+  const key = confounderKey("iv", "dv", "source");
+  assert.deepEqual(session.schema.confounder_statuses[key], { status, text });
+  assert.equal(confounderRows(session.project, ["source"])[0].text, text);
+  assert.deepEqual(publicConfounderStatuses(session.schema.confounder_statuses)[key], { status });
+});
+
+test("estimate review checks both arms, separates specifications, and flags stale decisions", async () => {
+  const session = await fixture();
+  const links = [
+    { raw_causal_link_id: "r1", source_variable_id: "s1", target_variable_id: "i", paper_id: "exposure study" },
+    { raw_causal_link_id: "r2", source_variable_id: "s2", target_variable_id: "d", paper_id: "outcome study" },
+  ];
+  session.evidence.rawLinks = async ids => ids ? links.filter(row => ids.includes(row.raw_causal_link_id)) : links;
+  await session.setAnchors({ ivId: "iv", dvId: "dv" });
+  const first = { paperId: "focal-paper", specification: "Table C1, Model 3, Austria" };
+  const second = { ...first, specification: "Table C3, Model 2, Austria panel" };
+  const shared = { groupId: "source", status: "unaddressed", text: "Study adjustment evidence.",
+    evidence: { sharedCause: "supported", exposureFindingIds: ["r1"], outcomeFindingIds: ["r2"],
+      adjustmentSource: "Table C1, Model 3 covariates" } };
+  await session.setEstimate(first);
+  await assert.rejects(session.ready(), /source \(unreviewed\)/);
+  await assert.rejects(session.setConfounderStatus({ ...shared, evidence: { ...shared.evidence, sharedCause: "insufficient" } }),
+    /requires a supported shared cause/);
+  await assert.rejects(session.setConfounderStatus({ ...shared, evidence: { ...shared.evidence, outcomeFindingIds: ["r1"] } }),
+    /support a directed route to each endpoint/);
+  const status = "insufficient_evidence_of_shared_cause";
+  await session.setConfounderStatus({ ...shared, status, evidence: { ...shared.evidence, sharedCause: "insufficient" },
+    text: "The two findings use different belief constructs." });
+  const reviewed = (await session.diff()).review.confounders[0];
+  assert.equal(reviewed.status, status);
+  assert.deepEqual(reviewed.evidence.outcomeFindingIds, ["r2"]);
+
+  await session.setEstimate(second);
+  await session.setFindingDecision({ rawLinkId: "r2", excluded: true, reasonCode: "not_relevant_to_focal_contrast",
+    reasonText: "Private estimate-specific rationale." });
+  assert.equal((await session.graph()).view.confounders.confounderIds.length, 0);
+  assert.equal(session.schema.finding_decisions, undefined);
+  assert.equal(session.publicationSchema.study_finding_decisions.r2.reason_code, "not_relevant_to_focal_contrast");
+  const { files } = await canonicalizeWorkingSchema(session.publicationSchema);
+  const publicReview = JSON.parse(new TextDecoder().decode(files.get("study-decisions.json")));
+  assert.equal(publicReview.study_estimate.specification, second.specification);
+  assert.deepEqual(publicReview.study_finding_decisions.r2,
+    { display_status: "excluded", reason_code: "not_relevant_to_focal_contrast" });
+  assert.equal(publicReview.finding_decisions, undefined);
+
+  await session.setEstimate(first);
+  assert.deepEqual((await session.graph()).view.confounders.confounderIds, ["source"]);
+  assert.equal((await session.diff()).review.confounders[0].state, "reviewed");
+  await session.removeVariables({ groupId: "source", variableIds: ["s3"] });
+  await assert.rejects(session.ready(), /source \(stale\)/);
+  await session.setConfounderStatus({ ...shared, status, evidence: { ...shared.evidence, sharedCause: "insufficient" } });
+  assert.equal((await session.ready()).status, "ready");
+});
+
+test("a split's residual remains in the schema and leaves the estimate graph", async () => {
+  const session = await fixture();
+  const links = [
+    { raw_causal_link_id: "r1", source_variable_id: "s2", target_variable_id: "i", paper_id: "exposure study" },
+    { raw_causal_link_id: "r2", source_variable_id: "s3", target_variable_id: "d", paper_id: "outcome study" },
+  ];
+  session.evidence.rawLinks = async ids => ids ? links.filter(row => ids.includes(row.raw_causal_link_id)) : links;
+  await session.setAnchors({ ivId: "iv", dvId: "dv" });
+  await session.split({ sourceGroupIds: ["source"], newGroupId: "new", newLabel: "New",
+    newDescription: "Source member selected for this split.", residualLabels: { source: "Other source" }, newVariableIds: ["s1"] });
+  assert.deepEqual((await session.graph()).view.confounders.confounderIds, ["source"]);
+  await session.setEstimate({ paperId: "focal-paper", specification: "Table 1, Model 2", maxPathLength: 1 });
+  assert.deepEqual((await session.graph()).view.confounders.confounderIds, []);
+  assert.deepEqual(session.schema.groups.find(group => group.group_id === "source").variable_ids, ["s2", "s3"]);
+  assert.equal((await session.ready()).status, "ready");
+});
+
+test("estimate review rejects a minimal-adjustment claim with an open route even with an explanation", async () => {
+  const session = await routedFixture();
+  await session.setEstimate({ paperId: "focal-paper", specification: "Table 1, Model 2", maxPathLength: 2 });
+  await assert.rejects(session.setConfounderStatus({ groupId: "source", status: "not_in_minimal_adjustment_set",
+    text: "A placeholder explanation.", evidence: { sharedCause: "supported",
+      exposureFindingIds: ["r1"], outcomeFindingIds: ["r2", "r3"] } }), /open backdoor route/);
+  await assert.rejects(session.setConfounderStatus({ groupId: "source", status: "causes_y_only_via_x",
+    text: "Only via exposure.", evidence: { sharedCause: "insufficient",
+      exposureFindingIds: ["r1"], outcomeFindingIds: ["r2", "r3"] } }), /route from the exposure to the outcome/);
+});
+
+test("rejecting and restoring a variable round trips its group membership", async () => {
+  const session = await fixture();
+  await session.rejectVariables({ variableIds: ["s1"] });
+  await session.rejectVariables({ variableIds: ["s1"] });
+  assert.deepEqual(session.schema.groups.find(group => group.group_id === "source").variable_ids, ["s2", "s3"]);
+  assert.deepEqual(session.schema.rejected_variables[0].previous_group_ids, ["source"]);
+  await session.restoreVariables({ variableIds: ["s1"] });
+  assert.deepEqual(session.schema.groups.find(group => group.group_id === "source").variable_ids, ["s2", "s3", "s1"]);
+  assert.deepEqual(session.schema.rejected_variables, []);
+  assert.deepEqual(session.schema.hidden_variable_ids, []);
+});
+
+test("a reopened session resumes the same publication after a failed upload", async () => {
+  const session = await fixture();
+  session.record.sourcePublication.id = "parent";
+  await session.setAnchors({ ivId: "iv", dvId: "dv" });
+  await session.ready();
+  const service = fakePublishService();
+  const owner = await service.fetchImpl("https://api.test/v1/owners", {
+    method: "POST", body: JSON.stringify({ turnstile: "good-token" }),
+  });
+  const { token } = await owner.json();
+  await withEnv("ECHO_OWNER_TOKEN", token, async () => {
+    session.evidence.layoutSource = async () => "fixture";
+    let writes = 0;
+    session.publicationFetch = async (url, init) => {
+      if (init.method === "PUT" && ++writes === 2) return new Response("Unavailable", { status: 503 });
+      return service.fetchImpl(url, init);
+    };
+    await assert.rejects(session.publish(), /503/);
+    const [reservedId] = service.uploads.keys();
+    assert.ok(reservedId);
+    assert.equal(session.status, "publish_failed");
+
+    const reopened = await EchoAgentSession.open(session.record.id, session.home);
+    reopened.evidence = session.evidence;
+    reopened.publicationFetch = service.fetchImpl;
+    assert.equal((await reopened.publish()).publicationId, reservedId);
+    assert.equal(service.rows.size, 1);
+    assert.equal(service.uploads.size, 0);
+  });
 });

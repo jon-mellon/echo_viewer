@@ -2,7 +2,7 @@
 // evidence in each direction; a hop counts when that direction is supported by
 // at least `minPapers` distinct papers and the link is traversable by the same
 // rule the identification diagrams use.
-import { directionalPaperCounter, excludedForConnectivity } from "./dag_view.mjs";
+import { directionalPaperCounter, directionalPaperKeys, excludedForConnectivity } from "./dag_view.mjs";
 
 export { directionalPaperCounter };
 
@@ -10,7 +10,7 @@ export const MAX_NEIGHBORHOOD_DEPTH = 4;
 
 /** Links whose paper keys an edit dropped; only these need per-finding records. */
 export function linksNeedingExactCounts(links = []) {
-  return links.filter(link => !Array.isArray(link.a_to_b_paper_table_keys) || !Array.isArray(link.b_to_a_paper_table_keys));
+  return links.filter(link => !directionalPaperKeys(link, true) || !directionalPaperKeys(link, false));
 }
 
 /** Directed hops `from → to` with their paper support. */
@@ -180,4 +180,45 @@ export function checkAdjustmentClaim({ links = [], confounderId, ivId, dvId, con
   routes.sort((a, b) => a.ivArm.length + a.dvArm.length - b.ivArm.length - b.dvArm.length
     || a.display.localeCompare(b.display));
   return { claimHolds: !routes.length, openRoutes: routes.slice(0, maxRoutes), totalRoutes: routes.length };
+}
+
+/** Find a short backdoor path through the candidate that conditioning opens at a collider. */
+export function findConditionedColliderRoute({ links, confounderId, ivId, dvId, controlledIds, maxLength }) {
+  if (!controlledIds.length) return null;
+  const controlled = new Set(controlledIds);
+  const activatesCollider = new Set(controlled);
+  const incoming = new Map();
+  const adjacent = new Map();
+  const append = (map, id, value) => {
+    if (!map.has(id)) map.set(id, []);
+    map.get(id).push(value);
+  };
+  for (const { from, to } of directedHops(links)) {
+    append(incoming, to, from);
+    append(adjacent, from, { next: to, forward: true });
+    append(adjacent, to, { next: from, forward: false });
+  }
+  for (const node of activatesCollider) {
+    for (const parent of incoming.get(node) || []) activatesCollider.add(parent);
+  }
+
+  function walk(path, directions, hasCandidate, hasOpenCollider) {
+    const node = path.at(-1);
+    if (node === dvId) {
+      return hasCandidate && hasOpenCollider
+        ? directions.reduce((route, forward, i) => route + (forward ? " → " : " ← ") + path[i + 1], ivId)
+        : null;
+    }
+    if (directions.length >= maxLength) return null;
+    for (const { next, forward } of adjacent.get(node) || []) {
+      if (path.includes(next) || (node === ivId && forward)) continue;
+      const collider = directions.at(-1) === true && !forward;
+      if (node !== ivId && (collider ? !activatesCollider.has(node) : controlled.has(node))) continue;
+      const route = walk([...path, next], [...directions, forward],
+        hasCandidate || (node === confounderId && !collider), hasOpenCollider || collider);
+      if (route) return route;
+    }
+    return null;
+  }
+  return walk([ivId], [], false, false);
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { causalNeighborhood, checkAdjustmentClaim, checkOnlyViaClaim, directedHops, directionalPaperCounter, linksNeedingExactCounts } from "../site/causal_neighborhood.mjs";
+import { causalNeighborhood, checkAdjustmentClaim, checkOnlyViaClaim, directedHops, directionalPaperCounter,
+  findConditionedColliderRoute, linksNeedingExactCounts } from "../site/causal_neighborhood.mjs";
 import { computeFocusLayout } from "../site/dag_layout.mjs";
 
 const keys = n => Array.from({ length: n }, (_, i) => `p${i}`);
@@ -8,6 +9,17 @@ const link = (a, b, direction, forward = 0, backward = 0, extra = {}) => ({
   edge_id: `${a}__${b}`, group_a: a, group_b: b, direction_type: direction,
   a_to_b_paper_table_keys: keys(forward), b_to_a_paper_table_keys: keys(backward),
   display_status: "active_by_default", ...extra,
+});
+
+test("conditioning on a collider or its descendant opens a backdoor path", () => {
+  const args = { confounderId: "a", ivId: "x", dvId: "y", maxLength: 6, links: [
+    link("a", "x", "A_TO_B", 1), link("a", "c", "A_TO_B", 1),
+    link("b", "c", "A_TO_B", 1), link("b", "y", "A_TO_B", 1), link("c", "d", "A_TO_B", 1),
+  ] };
+  assert.equal(findConditionedColliderRoute({ ...args, controlledIds: [] }), null);
+  assert.equal(findConditionedColliderRoute({ ...args, controlledIds: ["c"] }), "x ← a → c ← b → y");
+  assert.equal(findConditionedColliderRoute({ ...args, controlledIds: ["d"] }), "x ← a → c ← b → y");
+  assert.equal(findConditionedColliderRoute({ ...args, controlledIds: ["d", "b"] }), null);
 });
 
 // a → x (3), b → x (2), c → a (5), c → b (1), x → y (4), y → z (2), x ↔ w (2 / 2)

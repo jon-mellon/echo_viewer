@@ -10,7 +10,7 @@ import { AGENT_DEFAULT_PUBLICATION_ID, agentDataSelection } from "./default_data
 import { browserV2ManifestLayout, validateBrowserV2EvidenceBinding } from "../site/dag_manifest.mjs";
 import { loadGroupingSchemaFolder } from "../site/grouping_schema_loader.mjs";
 import { canonicalFolderHash, stableJson } from "../site/grouping_schema_writer.mjs";
-import { validateCompiledArtifact } from "../site/compiled_dag.mjs";
+import { indexRawLinks, validateCompiledArtifact } from "../site/compiled_dag.mjs";
 import { validateGroupingSchema } from "../site/data_validation.mjs";
 import { pairKey } from "../site/dag_link_aggregation.mjs";
 import { lookupPublishedSchema, publicSchemaBaseUrl } from "../site/publication_access.mjs";
@@ -243,20 +243,19 @@ export function localEvidence(snapshotDir) {
       if (!ids.length) return [];
       return duckRows(`SELECT * FROM read_parquet(${relation("causal_link_occurrences")}) WHERE source_variable_id IN (${list(ids)}) OR target_variable_id IN (${list(ids)})`);
     },
+    async paperFindings(paperId, { limit = 100, offset = 0 } = {}) {
+      const pageSize = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 100)));
+      const start = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
+      return duckRows(`SELECT * FROM read_parquet(${relation("causal_link_occurrences")})
+        WHERE lower(paper_id) = lower(${sqlString(paperId)}) ORDER BY raw_causal_link_id LIMIT ${pageSize} OFFSET ${start}`);
+    },
     async candidateInputs() {
       const layout = await this.layoutSource();
       const variables = await duckRows(`SELECT v.variable_id,l.map_x,l.map_y FROM read_parquet(${relation("variable_occurrences")}) v JOIN read_parquet(${relation("variable_layouts")}) l USING (variable_id) WHERE l.layout_source=${sqlString(layout)}`);
       const similarity = await duckRows(`SELECT source,target,weight FROM read_parquet(${relation("similarity_edges")}) WHERE layout_source=${sqlString(layout)}`);
-      const rawLinks = await this.rawLinks();
-      const linkLookup = new Map();
-      for (const link of rawLinks) {
-        const key = `${link.source_variable_id}->${link.target_variable_id}`;
-        if (!linkLookup.has(key)) linkLookup.set(key, []);
-        linkLookup.get(key).push(link.raw_causal_link_id);
-      }
       return { variables: new Map(variables.map(variable => [variable.variable_id, variable])),
         similarityEdgeMap: new Map(similarity.map(edge => [pairKey(edge.source, edge.target), edge.weight])),
-        linkLookup };
+        ...indexRawLinks(await this.rawLinks()) };
     },
   };
 }

@@ -690,7 +690,7 @@ export function createTaskViews({ state, searchGroups, searchStatus = () => "rea
             select ? h("div", { className: "variable-disposition-line" }, select, warning) : null,
             warningText,
             item.noLongerCandidate ? h("p", { className: "small-note review-row-note", textContent: "Not a candidate with the current filters." }) : null,
-            item.text && ["removed_other", "other"].includes(item.status) ? h("p", { className: "small-note review-row-note", textContent: `Private note: ${item.text}` }) : null,
+            item.text ? h("p", { className: "small-note review-row-note", textContent: `Private note: ${item.text}` }) : null,
             item.status === "removed_other" ? h("button", { type: "button", className: "btn btn--ghost btn--sm review-edit-note", textContent: "Edit reason",
               onclick: () => onReviewVariable(view, item.groupId, "removed_other") }) : null);
         })),

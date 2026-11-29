@@ -50,14 +50,38 @@ the lookup directly. An unavailable index is reported when Jev runs.
 Use `echo_diff` to review the complete local revision and `echo_ready` to
 validate and freeze it. `echo_publish` is the only publication tool. It uses
 the Cloudflare publishing service to upload immutable files and register the
-publication. It cannot be called a second time in that session and never runs
-automatically. Supply `ECHO_OWNER_TOKEN` through the process environment to
+publication. Call it again after a failed or interrupted upload to resume the
+same publication. It never runs automatically. Supply `ECHO_OWNER_TOKEN` through the process environment to
 publish from the agent. The token has the form `<owner uuid>.<64 hex>` and is
 created by publishing once in the browser; keep it private.
 
+For a paper review, select the graph anchors and call `echo_set_estimate` with
+the paper ID and the exact table, model, and sample. Each estimate has its own
+decisions, including findings excluded for the focal contrast. List any
+graph groups conditioned on through the model or sample in
+`conditionedGroupIds`. Inspect
+`echo_diff` for the chosen estimate, each verdict and its private evidence, and
+any unreviewed or stale candidates. After changes to graph memberships or
+exclusions, review the affected estimate again before calling `echo_ready`.
+Published study decisions identify the estimate and its finding exclusions.
+The compiled publication graph uses the reusable evidence; the agent applies
+estimate-specific exclusions when reviewing that estimate.
+Use `graphOnly: true` when recording a diagnostic status for a general graph
+assessment without a paper or estimate.
+
+Provide the reviewed finding IDs separately for the exposure and outcome arms
+when setting a status. A supported common-cause judgment requires an active
+directed route on both sides. Explain why the findings measure a shared cause,
+especially when they use different measures. If the evidence is insufficient,
+record that judgment and list any findings you reviewed. When evaluating
+adjustment, cite the exact specification or design evidence in
+`adjustmentSource`. The service checks the recorded links and statuses;
+evaluating measurement and causal credibility still requires reading the sources.
+
 Two optional checks challenge confounder statuses against the graph. Each is
-off unless its variable is set to `1` in the MCP server's environment, and each
-applies only to its own status. Both read the working graph's current links
+off for graph-only edits unless its variable is set to `1` in the MCP server's
+environment. Both are applied to their respective statuses in an estimate
+review. Both read the working graph's current links
 (any link with at least one supporting paper), search only short routes, and so
 cannot prove a claim, only find counter-evidence. When either is on, the rules
 are also sent to the client in the MCP `initialize` instructions.
@@ -72,8 +96,10 @@ are also sent to the client in the MCP `initialize` instructions.
   for. The call is refused while the confounder has a directed arm to the IV and
   a directed arm to the DV, each at most three links, sharing no group, through
   no adjusted-for group and not through the IV or DV (IV ← … ← K → … → DV).
-  The agent repeats it with `text` saying which group blocks each listed route
-  or why it is not a real causal path. The check only requires non-empty text.
+  For graph-only edits, a private explanation can override the refusal. For
+  an estimate review, update the adjustment or finding decisions and reassess
+  the candidate. The estimate review also checks short paths opened by
+  conditioning on a collider or its descendant.
 
 The wording shown to agents is in `agent/diagnostic_checks.mjs`. Nothing in
 the browser UI uses these checks.

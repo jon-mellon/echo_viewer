@@ -130,6 +130,7 @@ export async function publishWorkingSchema({
     return publishWorkingSchema({ schema, previousPublication, compiledDag, compileInput, cryptoApi, onProgress, fetchImpl, cloudflare, freshAttempt: true });
   }
   try { storage?.setItem(pendingKey, JSON.stringify({ id: publicationId, fingerprint })); } catch { /* retry is limited to this attempt */ }
+  await cloudflare.persistPending?.(pendingKey, { id: publicationId, fingerprint });
   const saved = await publishFiles({
     owner: user, publicationId, contentHash: canonical.contentHash, compilerVersion: compiled.manifest.compiler_version,
     row: { title: schema.label || "Published variable schema", description: schema.description || null,

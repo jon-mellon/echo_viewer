@@ -338,7 +338,8 @@ export function createDagInspectorController({
       const decision = state.project.finding_decisions?.[id];
       const excluded = decision?.display_status === "excluded";
       const reasonLabel = decision?.reason_code === "not_relevant_to_target_population"
-        ? "Not relevant to target population" : decision?.reason_code === "concept_miscategorized"
+        ? "Not relevant to target population" : decision?.reason_code === "not_relevant_to_focal_contrast"
+          ? "Not relevant to the focal exposure or outcome" : decision?.reason_code === "concept_miscategorized"
           ? "Concept miscategorized" : decision?.reason_code === "other" ? "Other" : "";
       const canDecide = Boolean((raw.paper_title || raw.paper_id)
         && loadedConceptLabel(raw.source_variable_id) && loadedConceptLabel(raw.target_variable_id));
@@ -371,6 +372,7 @@ export function createDagInspectorController({
       if (pendingFindingId !== id || !canDecide) return row;
       const reason = h("select", { className: "select-input", attrs: { "aria-label": "Claim exclusion reason" } },
         h("option", { value: "not_relevant_to_target_population", textContent: "Not relevant to target population" }),
+        h("option", { value: "not_relevant_to_focal_contrast", textContent: "Not relevant to the focal exposure or outcome" }),
         h("option", { value: "concept_miscategorized", textContent: "Concept miscategorized" }),
         h("option", { value: "other", textContent: "Other" }));
       if (focusPage?.findingId === id && focusPage.control === "reason") findingFocusTarget = reason;

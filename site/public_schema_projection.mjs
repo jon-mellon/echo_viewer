@@ -11,23 +11,28 @@ export function publicFindingDecisions(decisions = {}) {
   return Object.fromEntries(Object.entries(decisions).flatMap(([rawId, decision]) =>
     decision?.display_status === "excluded" ? [[rawId, {
       display_status: "excluded",
-      ...(["not_relevant_to_target_population", "concept_miscategorized", "other"].includes(decision.reason_code)
+      ...(["not_relevant_to_target_population", "not_relevant_to_focal_contrast", "concept_miscategorized", "other"].includes(decision.reason_code)
         ? { reason_code: decision.reason_code } : {}),
     }]] : []));
 }
 
 export function publicSchemaProjection(schema) {
-  const { link_decisions: _localDecisions, finding_decisions: _localFindings,
-    finding_reviews: _localReviews,
+  const { link_decisions: _localDecisions, finding_decisions: _localFindings, study_finding_decisions: _localStudyFindings,
+    study_estimate: estimate, finding_reviews: _localReviews,
     confounder_statuses: _localConfounders, collider_statuses: _localColliders, exclusion_statuses: _localExclusion, ...rest } = schema;
   const colliderStatuses = publicDiagnosticStatuses(schema.collider_statuses, COLLIDER_STATUSES);
   const linkDecisions = publicLinkDecisions(schema.link_decisions);
   const findingDecisions = publicFindingDecisions(schema.finding_decisions);
+  const studyFindingDecisions = publicFindingDecisions(schema.study_finding_decisions);
   return {
     ...rest,
     groups: (schema.groups || []).map(group => ({ ...group })),
     ...(Object.keys(linkDecisions).length ? { link_decisions: linkDecisions } : {}),
     ...(Object.keys(findingDecisions).length ? { finding_decisions: findingDecisions } : {}),
+    ...(estimate ? { study_estimate: { paperId: estimate.paperId, specification: estimate.specification,
+      maxPathLength: estimate.maxPathLength, ivId: estimate.ivId, dvId: estimate.dvId, instrumentId: estimate.instrumentId ?? null,
+      ...(estimate.conditionedGroupIds?.length ? { conditionedGroupIds: estimate.conditionedGroupIds } : {}) } } : {}),
+    ...(estimate && Object.keys(studyFindingDecisions).length ? { study_finding_decisions: studyFindingDecisions } : {}),
     ...(Object.keys(publicConfounderStatuses(schema.confounder_statuses)).length
       ? { confounder_statuses: publicConfounderStatuses(schema.confounder_statuses) } : {}),
     ...(Object.keys(colliderStatuses).length ? { collider_statuses: colliderStatuses } : {}),

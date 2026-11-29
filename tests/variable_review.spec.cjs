@@ -33,6 +33,9 @@ test("one review list replaces tickboxes and the separate status panel; schema e
   await expect(page.locator("#exploreResults input[type=checkbox]")).toHaveCount(0);
   await expect(page.locator("#confounderConfig")).toBeHidden();
   const menu = page.locator('.variable-disposition[data-group-id="c"]');
+  await menu.selectOption({ label: "Insufficient evidence of a shared cause" });
+  await expect(menu).toHaveValue("insufficient_evidence_of_shared_cause");
+  await expect(page.locator('.variable-review-row[data-group-id="c"]')).toHaveClass(/is-accounted/);
   await menu.selectOption("not_in_minimal_adjustment_set");
   await expect(menu).toHaveValue("not_in_minimal_adjustment_set");
   const ids = await page.evaluate(() => [...window.__dagBuilderState.confounderGroupIds]);

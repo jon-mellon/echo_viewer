@@ -1,5 +1,6 @@
 import { directedGroupLabels } from "./dag_exports.mjs";
 import { CONTROL_WARNING } from "./confounder_status.mjs";
+import { directionalPaperKeys } from "./dag_view.mjs";
 
 // A table of exactly what the graph draws. Each row is a path: the variables
 // along it are buttons that open their definitions, and the arrows between
@@ -15,8 +16,8 @@ function paperPrefixes(keys) {
 
 /** Distinct papers behind the direction(s) a link points; null when the DAG carries no paper keys. */
 export function linkPapers(link) {
-  const forward = paperPrefixes(link.a_to_b_paper_table_keys);
-  const backward = paperPrefixes(link.b_to_a_paper_table_keys);
+  const forward = paperPrefixes(directionalPaperKeys(link, true));
+  const backward = paperPrefixes(directionalPaperKeys(link, false));
   if (!forward && !backward) return null;
   const shown = link.direction_type === "A_TO_B" ? forward
     : link.direction_type === "B_TO_A" ? backward : [...(forward || []), ...(backward || [])];
@@ -455,14 +456,14 @@ export function createDagTable({ container, onOpenVariable, onOpenEvidence, onSe
     return cell;
   }
 
-  /** A confounder's or collider's status: a menu, and a note when it is "Other". Saved on change. */
+  /** A diagnostic status menu and any private note supplied with the row. */
   function statusCell(entry, spec) {
     const select = el("select", { class: "select-input dag-table-status", "data-group-id": entry.id, "aria-label": `Status for ${entry.label}` },
       ...spec.options.map(option => el("option", { value: option.value, title: option.title, text: option.label })));
     if (entry.status.status === "other") select.append(el("option", { value: "other", text: "Other (previous status)" }));
     select.value = entry.status.status;
     select.classList.toggle("is-unaddressed", entry.status.status === "unaddressed");
-    const note = el("span", { class: "small-note", text: ["removed_other", "other"].includes(entry.status.status) && entry.status.text ? `Private note: ${entry.status.text}` : "" });
+    const note = el("span", { class: "small-note", text: entry.status.text ? `Private note: ${entry.status.text}` : "" });
     select.addEventListener("change", () => {
       const status = select.value;
       select.value = entry.status.status;

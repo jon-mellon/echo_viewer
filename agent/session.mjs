@@ -4,7 +4,7 @@ import { join } from "node:path";
 import * as projectOps from "../site/dag_project.mjs";
 import * as visibility from "../site/variable_visibility.mjs";
 import { CONFOUNDER_STATUSES, EXCLUSION_STATUSES, confounderKey, diagnosticKey, scopedDecisions } from "../site/confounder_status.mjs";
-import { checkAdjustmentClaim, checkOnlyViaClaim } from "../site/causal_neighborhood.mjs";
+import { checkAdjustmentClaim, checkOnlyViaClaim, findConditionedColliderRoute } from "../site/causal_neighborhood.mjs";
 import { fullCompileDag } from "../site/compiled_dag.mjs";
 import { deriveDagView } from "../site/dag_view.mjs";
 import { effectiveStudyGraph } from "../site/study_graph.mjs";
@@ -21,6 +21,7 @@ import { JEV_BATCH_SIZE, JEV_TEST_SIZE, cappedKeyStatus, randomSampleIds,
   jevRequestSizes, estimatedJevCharge } from "../site/definition_jev_core.mjs";
 import { DIRECT_PATH, MAX_ARM_LENGTH, checkAdjustmentEnabled, checkOnlyViaEnabled } from "./diagnostic_checks.mjs";
 import { agentHome, clonePublication, openLocalPublication, localEvidence } from "./local_data.mjs";
+import { decisionChanges, estimateKey, reviewFingerprint, validateReview } from "./estimate_review.mjs";
 
 function jsonSafe(value) {
   return JSON.parse(JSON.stringify(value, (_, item) => item instanceof Set ? [...item] : item instanceof Map ? Object.fromEntries(item) : item));
@@ -31,7 +32,7 @@ function projectFromSchema(schema, anchors = {}) {
   const typeId = type => schema.groups.find(group => group.type === type)?.group_id || "";
   return { ...project, groups: structuredClone(schema.groups),
     iv_group_id: anchors.ivId || typeId("iv"), dv_group_id: anchors.dvId || typeId("dv"),
-    instrument_group_id: anchors.instrumentId || typeId("instrument") || null,
+    instrument_group_id: Object.hasOwn(anchors, "instrumentId") ? anchors.instrumentId : typeId("instrument") || null,
     link_decisions: structuredClone(schema.link_decisions || {}),
     finding_decisions: structuredClone(schema.finding_decisions || {}),
     confounder_statuses: structuredClone(schema.confounder_statuses || {}),
@@ -42,6 +43,12 @@ function projectFromSchema(schema, anchors = {}) {
 
 /** The catch-all group is not a concept, so it can never be a confounder or lie on a path. */
 export const CATCH_ALL_GROUP_IDS = new Set(["category-other"]);
+
+function isStudyGroup(group) {
+  return !CATCH_ALL_GROUP_IDS.has(group.group_id) &&
+    !(group.provenance?.source_group_ids_retained_as_residuals &&
+      group.provenance.source_group_ids?.includes(group.group_id));
+}
 
 export class EchoAgentSession {
   constructor(record, home = agentHome()) {
@@ -72,10 +79,37 @@ export class EchoAgentSession {
   }
 
   get schema() { return this.record.schema; }
-  get project() { return projectFromSchema(this.schema, this.record.anchors); }
+  get estimateReview() {
+    const { estimate, anchors, estimateReviews } = this.record;
+    return estimate ? estimateReviews?.[estimateKey(estimate, anchors)] : null;
+  }
+  get project() {
+    const project = projectFromSchema(this.schema, this.record.anchors);
+    const review = this.estimateReview;
+    if (!review) return project;
+    Object.assign(project.finding_decisions, review.findingDecisions);
+    project.conditionedGroupIds = review.conditionedGroupIds || [];
+    const fingerprint = reviewFingerprint(project);
+    const reviewed = decisions => Object.fromEntries(Object.entries(decisions).flatMap(([key, decision]) =>
+      decision.fingerprint === fingerprint ? [[key, { status: decision.status, text: decision.text }]] : []));
+    return { ...project, confounder_statuses: reviewed(review.confounders), exclusion_statuses: reviewed(review.exclusions) };
+  }
+  get publicationSchema() {
+    const review = this.estimateReview;
+    if (!review) return this.schema;
+    const project = this.project;
+    return { ...this.schema, study_estimate: { ...this.record.estimate, ...this.record.anchors,
+      conditionedGroupIds: project.conditionedGroupIds },
+      confounder_statuses: project.confounder_statuses, exclusion_statuses: project.exclusion_statuses,
+      study_finding_decisions: review.findingDecisions };
+  }
   get status() { return this.record.status; }
   ownerStorage() {
-    return { getItem: key => key === "echo-owner-token" ? process.env.ECHO_OWNER_TOKEN || null : null };
+    return {
+      getItem: key => key === "echo-owner-token" ? process.env.ECHO_OWNER_TOKEN || null
+        : this.record.pendingPublication?.key === key ? JSON.stringify(this.record.pendingPublication.value) : null,
+      removeItem: key => { if (this.record.pendingPublication?.key === key) delete this.record.pendingPublication; },
+    };
   }
   async browseSplits({ sourceGroupIds }) {
     const ids = [...new Set(sourceGroupIds || [])];
@@ -97,7 +131,7 @@ export class EchoAgentSession {
         ({ publication_id, group_id, split_id, name, description, source_group_ids, source_labels }));
   }
   async applyPublishedSplit({ sourceGroupIds, publicationId, groupId, newGroupId, residualLabels,
-    role = "candidate", edit = false }) {
+    role = "candidate", edit = false, requiredVariableIds = [], candidateEvidence = [] }) {
     if (!publicationId || !groupId) throw new Error("Choose a published split by publication and group ID.");
     const rows = await this.browseSplits({ sourceGroupIds });
     const row = rows.find(candidate => candidate.publication_id === publicationId && candidate.group_id === groupId);
@@ -109,36 +143,41 @@ export class EchoAgentSession {
       || sources.some(group => group.variable_ids.every(id => ids.includes(id)))) {
       throw new Error("This published split does not fit the current source assignments.");
     }
+    if (requiredVariableIds.length && !requiredVariableIds.some(id => ids.includes(id))) {
+      throw new Error("This published split omits the focal variable. Keep its current group or choose a split that includes it.");
+    }
     return this.split({ sourceGroupIds, newGroupId, newLabel: row.name,
       newDescription: row.description, residualLabels, newVariableIds: ids,
-      role, edit, splitId: row.split_id });
+      role, edit, splitId: row.split_id, candidateEvidence });
   }
-  async save() {
-    const path = join(this.home, "sessions", `${this.record.id}.json`);
+  async save(record = this.record) {
+    const path = join(this.home, "sessions", `${record.id}.json`);
     await mkdir(join(this.home, "sessions"), { recursive: true });
     const temporary = `${path}.part-${process.pid}`;
-    await writeFile(temporary, JSON.stringify(this.record, null, 2) + "\n", { mode: 0o600 });
+    await writeFile(temporary, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
     await rename(temporary, path);
   }
   summary() {
     return { sessionId: this.record.id, status: this.status, revision: this.record.revision,
       sourcePublicationId: this.record.sourcePublication.id, snapshotId: this.record.snapshotId,
       groups: this.schema.groups.length, operations: this.record.operations.length,
-      anchors: this.record.anchors, publication: this.record.published || null };
+      anchors: this.record.anchors, estimate: this.record.estimate || null, publication: this.record.published || null };
   }
   async mutate(name, args, operation) {
     if (this.status !== "editing") throw new Error(`Session is ${this.status}; start a new session to edit.`);
     const original = this.record.schema;
     const next = structuredClone(original);
-    await operation(next);
+    const record = { ...this.record };
+    await operation(next, record);
     // Project operations can leave optional properties undefined. Echo's
     // persisted schema is JSON, so remove those before schema validation.
     const canonicalNext = JSON.parse(JSON.stringify(next));
     validateGroupingSchema(canonicalNext);
-    this.record.schema = canonicalNext;
-    this.record.revision += 1;
-    this.record.operations.push({ name, args, at: new Date().toISOString() });
-    await this.save();
+    record.schema = canonicalNext;
+    record.revision += 1;
+    record.operations = [...record.operations, { name, args, at: new Date().toISOString() }];
+    await this.save(record);
+    this.record = record;
     return this.summary();
   }
   async upsertGroup({ groupId, label, description = "", type = "candidate" }) {
@@ -169,27 +208,36 @@ export class EchoAgentSession {
     });
   }
   async split({ sourceGroupIds, newGroupId, newLabel, newDescription = "", residualLabels,
-    newVariableIds, role = "candidate", splitId = null, edit = false }) {
+    newVariableIds, role = "candidate", splitId = null, edit = false, candidateEvidence = [] }) {
     if ([...String(newDescription).trim()].length < 20) {
       throw new Error("Split descriptions must be at least 20 characters.");
     }
-    let nextAnchors = null;
-    await this.mutate(edit ? "edit_split" : "split", { sourceGroupIds, newGroupId, newLabel, newDescription,
-      residualLabels, newVariableIds, role, splitId }, schema => {
+    if (role === "candidate" && candidateEvidence.length) {
+      const selected = new Set(newVariableIds);
+      for (const { sourceGroupId, variableIds } of candidateEvidence) {
+        const moved = variableIds.filter(id => selected.has(id)).length;
+        const issue = moved === 0 ? "move none of the retained findings"
+          : moved === variableIds.length ? "move the entire retained fork together" : null;
+        if (issue) {
+          throw new Error(`This split would ${issue} for ${sourceGroupId}. Keep the current status and finish, or choose a split that separates its retained evidence.`);
+        }
+      }
+    }
+    return this.mutate(edit ? "edit_split" : "split", { sourceGroupIds, newGroupId, newLabel, newDescription,
+      residualLabels, newVariableIds, role, splitId }, (schema, record) => {
       const operation = edit ? projectOps.updateSplitCategories : projectOps.splitCategories;
       const next = operation(projectFromSchema(schema, this.record.anchors), {
         sourceGroupIds, newGroupId, newLabel, newDescription, residualLabels,
         newVariableIds, role, splitId, timestamp: new Date().toISOString(),
       });
       schema.groups = next.groups;
-      nextAnchors = { ...this.record.anchors };
+      const nextAnchors = { ...record.anchors };
       if (next.iv_group_id === newGroupId) nextAnchors.ivId = newGroupId;
       if (next.dv_group_id === newGroupId) nextAnchors.dvId = newGroupId;
       if (next.instrument_group_id === newGroupId) nextAnchors.instrumentId = newGroupId;
+      if (Object.keys(nextAnchors).some(key => nextAnchors[key] !== record.anchors[key])) delete record.estimate;
+      record.anchors = nextAnchors;
     });
-    this.record.anchors = nextAnchors;
-    await this.save();
-    return this.summary();
   }
   async rejectVariables({ variableIds, reason = "low_quality" }) {
     const ids = [...new Set(variableIds || [])];
@@ -200,22 +248,38 @@ export class EchoAgentSession {
       row.display_label || row.concept_label || ""]));
     return this.mutate("reject_variables", { variableIds: ids, reason }, schema => {
       const project = projectFromSchema(schema);
-      const entries = canonicalIds.map(id => ({ variable_id: id, member_variable_ids: [id], label: labelById.get(id),
+      const alreadyRejected = visibility.rejectedIds(project.rejected_variables, new Map(), new Map());
+      const entries = canonicalIds.filter(id => !alreadyRejected.has(id)).map(id => ({
+        variable_id: id, member_variable_ids: [id], label: labelById.get(id),
         reason, flagged_at: new Date().toISOString(), previous_group_ids: schema.groups
           .filter(group => group.variable_ids.includes(id)).map(group => group.group_id) }));
       const next = visibility.rejectVariables(project, entries, new Map(), new Map());
       schema.rejected_variables = next.rejected_variables;
-      schema.groups = projectOps.removeMembersEverywhere(next, canonicalIds).groups;
+      schema.groups = projectOps.removeMembersEverywhere(next, canonicalIds).project.groups;
       schema.hidden_variable_ids = [...new Set([...(schema.hidden_variable_ids || []), ...canonicalIds])].sort();
     });
   }
   async restoreVariables({ variableIds }) {
     const ids = [...new Set(variableIds || [])];
+    const resolvedIds = [...new Set([...ids, ...(await this.evidence.variables(ids))
+      .map(row => row.canonical_variable_id || row.variable_id)])];
     return this.mutate("restore_variables", { variableIds: ids }, schema => {
       let project = projectFromSchema(schema);
-      for (const id of ids) project = visibility.restoreRejection(project, id, new Map(), new Map());
+      const previousRejections = project.rejected_variables;
+      const restored = new Set();
+      for (const id of resolvedIds) project = visibility.restoreRejection(project, id, new Map(), new Map());
+      for (const entry of previousRejections) {
+        if (project.rejected_variables.includes(entry)) continue;
+        const memberIds = entry.member_variable_ids?.length ? entry.member_variable_ids : [entry.variable_id];
+        for (const id of memberIds) restored.add(id);
+        restored.add(entry.variable_id);
+        const previousGroup = entry.previous_group_ids?.find(groupId => ownGroup(schema, groupId));
+        const unassigned = memberIds.filter(id => !project.groups.some(group => group.variable_ids.includes(id)));
+        if (previousGroup && unassigned.length) project = projectOps.addMembers(project, previousGroup, unassigned, new Date().toISOString());
+      }
       schema.rejected_variables = project.rejected_variables;
-      schema.hidden_variable_ids = (schema.hidden_variable_ids || []).filter(id => !ids.includes(id));
+      schema.groups = project.groups;
+      schema.hidden_variable_ids = (schema.hidden_variable_ids || []).filter(id => !restored.has(id) && !resolvedIds.includes(id));
     });
   }
   async setAnchors({ ivId, dvId, instrumentId = null }) {
@@ -224,16 +288,49 @@ export class EchoAgentSession {
       throw new Error("Choose distinct existing IV and DV groups and an optional distinct instrument.");
     }
     if (instrumentId && (instrumentId === ivId || instrumentId === dvId)) throw new Error("Instrument must be distinct.");
-    await this.mutate("set_anchors", { ivId, dvId, instrumentId }, schema => {
+    return this.mutate("set_anchors", { ivId, dvId, instrumentId }, (schema, record) => {
       let project = projectFromSchema(schema, this.record.anchors);
       const timestamp = new Date().toISOString();
       project = projectOps.promoteAnchor(project, "iv", ivId, timestamp);
       project = projectOps.promoteAnchor(project, "dv", dvId, timestamp);
       schema.groups = project.groups;
+      if (ivId !== record.anchors.ivId || dvId !== record.anchors.dvId || instrumentId !== (record.anchors.instrumentId ?? null)) {
+        delete record.estimate;
+      }
+      record.anchors = { ivId, dvId, instrumentId };
     });
-    this.record.anchors = { ivId, dvId, instrumentId };
-    await this.save();
-    return this.summary();
+  }
+  async setEstimate({ paperId, specification, maxPathLength, conditionedGroupIds }) {
+    const { ivId, dvId } = this.record.anchors;
+    if (!ivId || !dvId) throw new Error("Set the exposure and outcome anchors before selecting an estimate.");
+    if (typeof paperId !== "string" || !paperId.trim() || typeof specification !== "string" || !specification.trim()) {
+      throw new Error("Supply a paper ID and an exact estimate specification, including the model and sample when applicable.");
+    }
+    const identity = { paperId: paperId.trim(), specification: specification.trim() };
+    const key = estimateKey(identity, this.record.anchors);
+    const previous = this.record.estimateReviews?.[key];
+    const depth = maxPathLength ?? previous?.maxPathLength ?? 1;
+    if (!Number.isInteger(depth) || depth < 1 || depth > 99) {
+      throw new Error("Review path length must be an integer from 1 to 99.");
+    }
+    if (conditionedGroupIds !== undefined && (!Array.isArray(conditionedGroupIds)
+      || conditionedGroupIds.some(id => !ownGroup(this.schema, id) || [ivId, dvId].includes(id) || CATCH_ALL_GROUP_IDS.has(id)))) {
+      throw new Error("Conditioning groups must be existing groups distinct from the exposure and outcome.");
+    }
+    const estimate = { ...identity, maxPathLength: depth };
+    return this.mutate("set_estimate", { ...estimate, ...(conditionedGroupIds === undefined ? {} : { conditionedGroupIds }) }, (_schema, record) => {
+      record.estimate = estimate;
+      record.estimateReviews = { ...record.estimateReviews, [key]: {
+        confounders: {}, exclusions: {}, findingDecisions: {}, findingReviews: {}, ...previous,
+        maxPathLength: depth,
+        conditionedGroupIds: conditionedGroupIds === undefined ? previous?.conditionedGroupIds || []
+          : [...new Set(conditionedGroupIds)].sort(),
+      } };
+    });
+  }
+  updateEstimateReview(record, changes) {
+    const key = estimateKey(record.estimate, record.anchors);
+    record.estimateReviews = { ...record.estimateReviews, [key]: { ...record.estimateReviews[key], ...changes } };
   }
   async setEdgeDecision({ edgeId, excluded, reason = "" }) {
     const graph = await this.graph();
@@ -247,28 +344,64 @@ export class EchoAgentSession {
   async setFindingDecision({ rawLinkId, excluded, reasonCode = "", reasonText = "" }) {
     if (!(await this.evidence.rawLinks([rawLinkId])).length) throw new Error("Unknown finding ID.");
     if (!excluded && reasonCode) throw new Error("Reason codes apply only to excluded findings.");
-    return this.mutate("set_finding_decision", { rawLinkId, excluded, reasonCode, reasonText }, schema => {
+    const review = this.estimateReview;
+    if (reasonCode === "not_relevant_to_focal_contrast" && !review) {
+      throw new Error("Select the estimate before excluding a finding for the focal contrast.");
+    }
+    const decision = excluded ? { display_status: "excluded", ...(reasonCode ? { reason_code: reasonCode } : {}),
+      ...(reasonText ? { reason_text: reasonText } : {}) } : null;
+    const retained = !excluded && reasonText.trim() ? { status: "retained", reason_text: reasonText } : null;
+    return this.mutate("set_finding_decision", { rawLinkId, excluded, reasonCode, reasonText }, (schema, record) => {
+      if (review) {
+        const findingDecisions = { ...review.findingDecisions };
+        const findingReviews = { ...review.findingReviews };
+        if (decision) findingDecisions[rawLinkId] = decision;
+        else delete findingDecisions[rawLinkId];
+        if (retained) findingReviews[rawLinkId] = retained;
+        else delete findingReviews[rawLinkId];
+        // Use the same decision validation as the working schema.
+        validateGroupingSchema({ ...schema, finding_decisions: findingDecisions, finding_reviews: findingReviews });
+        this.updateEstimateReview(record, { findingDecisions, findingReviews });
+        return;
+      }
       const project = projectFromSchema(schema);
-      schema.finding_decisions = projectOps.setFindingDecision(project, rawLinkId,
-        excluded ? { display_status: "excluded", ...(reasonCode ? { reason_code: reasonCode } : {}),
-          ...(reasonText ? { reason_text: reasonText } : {}) } : null).finding_decisions;
+      schema.finding_decisions = projectOps.setFindingDecision(project, rawLinkId, decision).finding_decisions;
       schema.finding_reviews ||= {};
-      if (excluded || !reasonText.trim()) delete schema.finding_reviews[rawLinkId];
-      else schema.finding_reviews[rawLinkId] = { status: "retained", reason_text: reasonText };
+      if (retained) schema.finding_reviews[rawLinkId] = retained;
+      else delete schema.finding_reviews[rawLinkId];
     });
   }
-  async setConfounderStatus({ groupId, status, text = "", rejectedPaths = [] }) {
+  async setConfounderStatus({ groupId, status, text = "", rejectedPaths = [], evidence }) {
     const { ivId, dvId } = this.record.anchors;
-    if (!ivId || !dvId || !ownGroup(this.schema, groupId)) throw new Error("Choose anchors and an existing group first.");
+    if (!ivId || !dvId || !ownGroup(this.schema, groupId) || [ivId, dvId].includes(groupId) || CATCH_ALL_GROUP_IDS.has(groupId)) {
+      throw new Error("Choose anchors and an existing candidate group first.");
+    }
     // "other" is still accepted: older confounder decisions use it and the schema validator allows it.
     if (!Object.hasOwn(CONFOUNDER_STATUSES, status) && status !== "other") {
       throw new Error(`Unknown confounder status "${status}". Use one of: ${[...Object.keys(CONFOUNDER_STATUSES), "other"].join(", ")}.`);
     }
-    if (status === "causes_y_only_via_x" && checkOnlyViaEnabled()) await this.requireOnlyViaRejections(groupId, rejectedPaths, text);
-    if (status === "not_in_minimal_adjustment_set" && checkAdjustmentEnabled()) await this.requireAdjustmentExplanation(groupId, text);
-    return this.mutate("set_confounder_status", { groupId, status, text, ...(rejectedPaths.length ? { rejectedPaths } : {}) }, schema => {
+    const review = this.estimateReview;
+    if (!review && evidence) throw new Error("Select an estimate before recording a structured evidence review.");
+    const project = this.project;
+    const checked = review ? await validateReview({ evidence, status, text, groupId,
+      project: { ...project, groups: project.groups.filter(isStudyGroup) },
+      rawLinks: ids => this.evidence.rawLinks(ids) }) : null;
+    if (status === "causes_y_only_via_x" && (review || checkOnlyViaEnabled())) await this.requireOnlyViaRejections(groupId, rejectedPaths, text);
+    if (status === "not_in_minimal_adjustment_set" && (review || checkAdjustmentEnabled())) {
+      await this.requireAdjustmentExplanation(groupId, review ? "" : text);
+    }
+    const key = confounderKey(ivId, dvId, groupId);
+    return this.mutate("set_confounder_status", { groupId, status, text, ...(rejectedPaths.length ? { rejectedPaths } : {}),
+      ...(checked ? { evidence: checked } : {}) }, (schema, record) => {
+      if (review) {
+        const confounders = { ...review.confounders, [key]: {
+          status, text, evidence: checked, rejectedPaths, fingerprint: reviewFingerprint(project),
+        } };
+        this.updateEstimateReview(record, { confounders });
+        return;
+      }
       schema.confounder_statuses ||= {};
-      schema.confounder_statuses[confounderKey(ivId, dvId, groupId)] = { status, ...(text ? { text } : {}) };
+      schema.confounder_statuses[key] = { status, ...(text ? { text } : {}) };
     });
   }
   /** With ECHO_CHECK_ONLY_VIA on, the agent must reject each other route to the outcome and say why. */
@@ -292,20 +425,30 @@ export class EchoAgentSession {
     if (!text.trim()) throw new Error(`rejectedPaths covers every route, but text is empty. Explain, for each of ${found.map(describe).join("; ")}, which link is not a real causal effect and why.`);
   }
   /** With ECHO_CHECK_ADJUSTMENT on, the agent must say what blocks each open backdoor route through the confounder. */
-  async requireAdjustmentExplanation(groupId, text) {
+  async requireAdjustmentExplanation(groupId, text, dag) {
     const { ivId, dvId } = this.record.anchors;
-    const { dag } = await this.graph();
-    const controlledIds = scopedDecisions(this.project, "confounders")
-      .filter(row => ["explicitly_controlled", "accounted_for_by_design"].includes(row.status) && row.groupId !== groupId)
-      .map(row => row.groupId);
+    dag ??= (await this.graph()).dag;
+    const project = this.project;
+    const decisions = scopedDecisions(project, "confounders").filter(row => row.groupId !== groupId);
+    const conditionedIds = [...new Set([...(project.conditionedGroupIds || []).filter(id => id !== groupId),
+      ...decisions.filter(row => row.status === "explicitly_controlled").map(row => row.groupId)])];
+    const controlledIds = [...new Set([...conditionedIds,
+      ...decisions.filter(row => row.status === "accounted_for_by_design").map(row => row.groupId)])];
     const { openRoutes, totalRoutes } = checkAdjustmentClaim({ links: dag.edges, confounderId: groupId, ivId, dvId,
       controlledIds, maxArmLength: MAX_ARM_LENGTH });
+    if (this.estimateReview && !totalRoutes) {
+      const route = findConditionedColliderRoute({ links: dag.edges, confounderId: groupId, ivId, dvId, controlledIds: conditionedIds,
+        maxLength: 2 * MAX_ARM_LENGTH });
+      if (route) throw new Error(`Conditioning in this estimate can open a backdoor route through "${groupId}": ${route}. Reassess the conditioning decisions and evidence for this route.`);
+    }
     if (!totalRoutes || text.trim()) return;
     const shown = openRoutes.map(route => route.display).join("; ");
     throw new Error(`"not_in_minimal_adjustment_set" claims adjusting for "${groupId}" is unnecessary, but ${totalRoutes} open backdoor route${totalRoutes === 1 ? "" : "s"} run through it that no adjusted-for group blocks`
       + `${totalRoutes > openRoutes.length ? ` (showing ${openRoutes.length})` : ""}: ${shown}. `
       + `Adjusted for now: ${controlledIds.length ? controlledIds.join(", ") : "none"}. `
-      + `Repeat the call with text saying, for each route, which group blocks it (and set that group to explicitly_controlled or accounted_for_by_design) or which link is not a real causal effect and why; or choose another status.`);
+      + (this.estimateReview
+        ? "Record the estimate-specific adjustment decision for the blocking group or exclude the inapplicable supporting findings for this estimate. Then reassess the candidate."
+        : "Repeat the call with text saying, for each route, which group blocks it (and set that group to explicitly_controlled or accounted_for_by_design) or which link is not a real causal effect and why; or choose another status."));
   }
   async setExclusionStatus({ groupId, status, text = "" }) {
     const { iv_group_id: ivId, dv_group_id: dvId, instrument_group_id: instrumentId } = this.project;
@@ -315,10 +458,17 @@ export class EchoAgentSession {
     if (!Object.hasOwn(EXCLUSION_STATUSES, status)) {
       throw new Error(`Unknown exclusion status "${status}". Use one of: ${Object.keys(EXCLUSION_STATUSES).join(", ")}.`);
     }
-    return this.mutate("set_exclusion_status", { groupId, status, text }, schema => {
+    const review = this.estimateReview;
+    const key = diagnosticKey(this.project, "exclusion", groupId);
+    return this.mutate("set_exclusion_status", { groupId, status, text }, (schema, record) => {
+      if (review) {
+        if (!text.trim()) throw new Error("Explain the exclusion restriction decision for this estimate.");
+        this.updateEstimateReview(record, { exclusions: { ...review.exclusions,
+          [key]: { status, text, fingerprint: reviewFingerprint(this.project) } } });
+        return;
+      }
       schema.exclusion_statuses ||= {};
-      schema.exclusion_statuses[diagnosticKey(projectFromSchema(schema, this.record.anchors), "exclusion", groupId)] =
-        { status, ...(text ? { text } : {}) };
+      schema.exclusion_statuses[key] = { status, ...(text ? { text } : {}) };
     });
   }
   async jevClassify(phase, { sourceGroupIds, description, useAIWhenPublishedAvailable = false }) {
@@ -432,32 +582,36 @@ export class EchoAgentSession {
       estimatedTestUsd: estimatedJevCharge(test, pricing), estimatedFullUsd: estimatedJevCharge(full, pricing),
       model: "typesafe/jev-1.13", publishedSplitLookup };
   }
-  async jevApplySplit({ newGroupId, newLabel, newDescription = "", residualLabels, role = "candidate", edit = false, splitId = null }) {
+  async jevApplySplit({ newGroupId, newLabel, newDescription = "", residualLabels,
+    role = "candidate", edit = false, splitId = null, candidateEvidence = [] }) {
     const run = this.record.jev;
     if (!run?.fullComplete) throw new Error("Run and review the full Jev split first.");
     const chosen = [...run.test, ...run.full].filter(row => row.side === "new").map(row => row.id);
     const result = await this.split({ sourceGroupIds: run.sourceGroupIds, newGroupId, newLabel, newDescription,
-      residualLabels, newVariableIds: chosen, role, edit, splitId });
+      residualLabels, newVariableIds: chosen, role, edit, splitId, candidateEvidence });
     this.record.jev = null;
     await this.save();
     return result;
   }
   async graph(options = {}) {
     const rawLinks = await this.evidence.rawLinks();
-    const project = projectFromSchema(this.schema, this.record.anchors);
-    const compiled = fullCompileDag({ schema: this.schema, project, rawLinks });
+    const project = this.project;
+    const compiled = fullCompileDag({ schema: { ...this.schema, finding_decisions: project.finding_decisions }, project, rawLinks });
+    const groups = this.schema.groups.filter(group => this.estimateReview
+      ? isStudyGroup(group) : !CATCH_ALL_GROUP_IDS.has(group.group_id));
+    const visible = new Set(groups.map(group => group.group_id));
     const dag = { ...compiled,
-      nodes: compiled.nodes.filter(node => !CATCH_ALL_GROUP_IDS.has(node.group_id)),
-      edges: compiled.edges.filter(edge => !CATCH_ALL_GROUP_IDS.has(edge.group_a) && !CATCH_ALL_GROUP_IDS.has(edge.group_b)) };
-    const effective = effectiveStudyGraph({ ...project, links: dag.edges,
-      groups: this.schema.groups.filter(group => !CATCH_ALL_GROUP_IDS.has(group.group_id)) });
+      nodes: compiled.nodes.filter(node => visible.has(node.group_id)),
+      edges: compiled.edges.filter(edge => visible.has(edge.group_a) && visible.has(edge.group_b)) };
+    const effective = effectiveStudyGraph({ ...project, links: dag.edges, groups });
     const view = deriveDagView({ groups: effective.groups,
       links: effective.links, ivId: project.iv_group_id, dvId: project.dv_group_id,
-      instrumentId: project.instrument_group_id, ...options });
+      instrumentId: project.instrument_group_id, maxPathLength: this.record.estimate?.maxPathLength, ...options });
     return jsonSafe({ dag: { ...dag, nodes: dag.nodes.filter(node => !effective.removed.has(node.group_id)), edges: effective.links }, baselineDag: dag, view });
   }
   async candidates() {
-    return buildCandidateQueue(projectFromSchema(this.schema, this.record.anchors),
+    const project = this.project;
+    return buildCandidateQueue({ ...project, groups: project.groups.filter(group => !CATCH_ALL_GROUP_IDS.has(group.group_id)) },
       await this.evidence.candidateInputs());
   }
   async groupNeighbors({ groupId, limit = 40 }) {
@@ -478,41 +632,90 @@ export class EchoAgentSession {
       rejectedIds: new Set(this.schema.hidden_variable_ids || []), selectedUoa: null,
       uoaFilterEnabled: false, uoaMatches: () => true }, Math.max(1, Math.min(200, Number(limit) || 40)));
   }
+  async reviewReport() {
+    const review = this.estimateReview;
+    if (!review) return null;
+    const project = this.project;
+    const fingerprint = reviewFingerprint(project);
+    const { view } = await this.graph();
+    const rows = (kind, candidates, decisions) => {
+      const candidateKeys = new Map(candidates.map(groupId => [diagnosticKey(project, kind, groupId), groupId]));
+      const allKeys = new Set([...candidateKeys.keys(), ...Object.keys(decisions)]);
+      return [...allKeys].map(key => {
+        const groupId = candidateKeys.get(key) || JSON.parse(key).at(-1);
+        const decision = decisions[key];
+        const state = !decision ? "unreviewed" : decision.fingerprint === fingerprint ? "reviewed" : "stale";
+        const { fingerprint: _fingerprint, ...details } = decision || {};
+        return { groupId, label: ownGroup(this.schema, groupId)?.label || groupId, candidate: candidateKeys.has(key), state, ...details };
+      }).sort((a, b) => a.groupId.localeCompare(b.groupId));
+    };
+    return { estimate: this.record.estimate, conditionedGroupIds: review.conditionedGroupIds || [],
+      confounders: rows("confounders", view.confounders.confounderIds, review.confounders),
+      exclusions: rows("exclusion", view.exclusionViolations.violationIds, review.exclusions),
+      findingDecisions: review.findingDecisions, findingReviews: review.findingReviews };
+  }
   async diff() {
     const before = new Map(this.record.baseSchema.groups.map(group => [group.group_id, group]));
     const after = new Map(this.schema.groups.map(group => [group.group_id, group]));
     const changedGroups = [...after].filter(([id, group]) => JSON.stringify(group) !== JSON.stringify(before.get(id)))
       .map(([id]) => id);
-    const canonical = await canonicalizeWorkingSchema(this.schema);
+    const canonical = await canonicalizeWorkingSchema(this.publicationSchema);
+    const decisionFields = ["confounder_statuses", "collider_statuses", "exclusion_statuses",
+      "link_decisions", "finding_decisions", "finding_reviews"];
+    const decisions = Object.fromEntries(decisionFields.map(field =>
+      [field, decisionChanges(this.record.baseSchema[field], this.schema[field])]));
     return { ...this.summary(), contentHash: canonical.contentHash,
       changedGroups, removedGroups: [...before.keys()].filter(id => !after.has(id)),
       findingDecisions: Object.keys(this.schema.finding_decisions || {}).length,
       edgeDecisions: Object.keys(this.schema.link_decisions || {}).length,
-      rejectedVariables: (this.schema.rejected_variables || []).length };
+      rejectedVariables: (this.schema.rejected_variables || []).length,
+      decisions, review: await this.reviewReport() };
   }
   async ready() {
     if (this.status !== "editing") throw new Error("Session is not editable.");
-    validateGroupingSchema(this.schema);
+    validateGroupingSchema(this.publicationSchema);
     const emptyGroups = this.schema.groups.filter(group => !group.variable_ids.length).map(group => group.group_id);
     if (emptyGroups.length) throw new Error(`Remove empty groups before publication: ${emptyGroups.join(", ")}`);
-    const rawLinks = await this.evidence.rawLinks();
-    fullCompileDag({ schema: this.schema, project: projectFromSchema(this.schema, this.record.anchors), rawLinks });
     const diff = await this.diff();
+    if (diff.review) {
+      const pending = [...diff.review.confounders, ...diff.review.exclusions].filter(row => row.candidate && row.state !== "reviewed");
+      if (pending.length) throw new Error(`Finish the estimate review before marking it ready. Pending: ${pending.map(row => `${row.groupId} (${row.state})`).join(", ")}.`);
+      const adjustmentClaims = diff.review.confounders.filter(row => row.state === "reviewed" && row.status === "not_in_minimal_adjustment_set");
+      if (adjustmentClaims.length) {
+        const { dag } = await this.graph();
+        for (const { groupId } of adjustmentClaims) await this.requireAdjustmentExplanation(groupId, "", dag);
+      }
+    } else {
+      const rawLinks = await this.evidence.rawLinks();
+      fullCompileDag({ schema: this.schema, project: this.project, rawLinks });
+    }
     if (diff.contentHash === this.record.sourcePublication.content_hash) {
       throw new Error("Working schema already matches the starting publication.");
     }
-    this.record.readyHash = diff.contentHash;
-    this.record.status = "ready";
-    await this.save();
+    const record = { ...this.record, readyHash: diff.contentHash, status: "ready" };
+    await this.save(record);
+    this.record = record;
     return { ...diff, status: "ready" };
   }
-  async publish({ maxPathLength = 1, showConfoundersOnly = true } = {}) {
-    if (this.status !== "ready") throw new Error("Review and mark this session ready before publishing.");
+  async publish({ maxPathLength = this.record.estimate?.maxPathLength ?? 1, showConfoundersOnly = true } = {}) {
+    if (this.publishing) throw new Error("Publication is already in progress.");
+    if (!["ready", "publishing", "publish_failed"].includes(this.status) || !this.record.readyHash) {
+      throw new Error("Review and mark this session ready before publishing.");
+    }
     if (!Number.isInteger(maxPathLength) || maxPathLength < 1 || maxPathLength > 99) {
       throw new Error("Permalink path length must be an integer from 1 to 99.");
     }
     if (typeof showConfoundersOnly !== "boolean") throw new Error("Invalid permalink confounder view option.");
-    const current = await canonicalizeWorkingSchema(this.schema);
+    this.publishing = true;
+    try {
+      return await this.publishReviewedSchema({ maxPathLength, showConfoundersOnly });
+    } finally {
+      this.publishing = false;
+    }
+  }
+  async publishReviewedSchema({ maxPathLength, showConfoundersOnly }) {
+    const schema = this.publicationSchema;
+    const current = await canonicalizeWorkingSchema(schema);
     if (current.contentHash !== this.record.readyHash) throw new Error("Schema changed after review.");
     const variableLayoutSource = await this.evidence.layoutSource();
     if (!process.env.ECHO_OWNER_TOKEN) throw new Error("Set ECHO_OWNER_TOKEN to a Cloudflare publication owner token before publishing from the agent.");
@@ -520,14 +723,19 @@ export class EchoAgentSession {
     this.record.status = "publishing";
     await this.save();
     try {
-      const result = await publishWorkingSchema({ schema: this.schema,
+      const result = await publishWorkingSchema({ schema,
         previousPublication: { publication_id: this.record.sourcePublication.id,
           storage_prefix: this.record.sourcePublication.storage_prefix },
         cloudflare: { storage: this.ownerStorage(),
+          persistPending: async (key, value) => {
+            this.record.pendingPublication = { key, value };
+            await this.save();
+          },
           ...(this.publicationFetch ? { fetchImpl: this.publicationFetch } : {}),
           solve: async () => { throw new Error("ECHO_OWNER_TOKEN is invalid."); } },
         compileInput: { project: projectFromSchema(this.schema, this.record.anchors), rawLinks } });
       this.record.status = "published";
+      delete this.record.publishError;
       const state = { project: this.project, data: { snapshot: { snapshot_id: this.record.snapshotId } },
         workflowMode: "dag", variableLayoutSource,
         confounderMaxPathLength: maxPathLength, showConfoundersOnly };

@@ -90,6 +90,7 @@
  * @property {string[]} b_to_a_raw_link_ids
  * @property {string[]} [a_to_b_paper_table_keys] absent on edges a local edit touched
  * @property {string[]} [b_to_a_paper_table_keys]
+ * @property {boolean} [paper_table_keys_present_only]
  * @property {string} display_status
  * @property {LinkDecision | null} user_decision
  */

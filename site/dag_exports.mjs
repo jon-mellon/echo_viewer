@@ -243,6 +243,7 @@ export function buildCollidersTable(fmt, { project, colliderGroupIds }) {
 
 const FINDING_REASONS = {
   not_relevant_to_target_population: "Not relevant to target population",
+  not_relevant_to_focal_contrast: "Not relevant to the focal exposure or outcome",
   concept_miscategorized: "Concept miscategorized",
   other: "Other",
 };

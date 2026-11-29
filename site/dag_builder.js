@@ -1439,7 +1439,8 @@ function renderGroupingSetControls() {
 function applyActiveGroupingSet() { return groupingSetController.applyActive(); }
 
 function candidateInputs() {
-  return { variables: state.variableById, similarityEdgeMap: state.similarityEdgeMap, linkLookup: state.linkLookup };
+  return { variables: state.variableById, similarityEdgeMap: state.similarityEdgeMap, linkLookup: state.linkLookup,
+    rawLinksById: state.rawLinksById };
 }
 
 // ─── Candidate queue ──────────────────────────────────────────────────────────
@@ -1743,6 +1744,7 @@ async function showExcludedFindings() {
       const label = raw ? `${truncate(raw.paper_title || raw.paper_id || id, 44)} · ${source} → ${target}` : id;
       const code = state.project.finding_decisions[id]?.reason_code;
       const reason = code === "not_relevant_to_target_population" ? "Not relevant to target population"
+        : code === "not_relevant_to_focal_contrast" ? "Not relevant to the focal exposure or outcome"
         : code === "concept_miscategorized" ? "Concept miscategorized"
           : code === "other" ? "Other" : "";
       const restore = h("button", { className: "btn btn--ghost", type: "button", textContent: "Restore" });

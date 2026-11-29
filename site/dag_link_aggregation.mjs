@@ -58,8 +58,9 @@ export function aggregateGroupLinks({ project, linkLookup, rawLinksById }) {
       b_to_a_raw_link_ids: bToA,
       a_to_b_present_raw_link_ids: aPresent,
       b_to_a_present_raw_link_ids: bPresent,
-      a_to_b_paper_table_keys: paperTableKeys(aToB, rawLinksById),
-      b_to_a_paper_table_keys: paperTableKeys(bToA, rawLinksById),
+      a_to_b_paper_table_keys: paperTableKeys(aPresent, rawLinksById),
+      b_to_a_paper_table_keys: paperTableKeys(bPresent, rawLinksById),
+      ...(aPresent.length !== aToB.length || bPresent.length !== bToA.length ? { paper_table_keys_present_only: true } : {}),
       display_status: decision?.display_status || "active_by_default",
       user_decision: decision,
     };

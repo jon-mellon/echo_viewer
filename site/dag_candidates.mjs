@@ -1,4 +1,4 @@
-import { pairKey } from "./dag_link_aggregation.mjs";
+import { edgeKey, isPresentLink, normalizeLinkDecision, pairKey } from "./dag_link_aggregation.mjs";
 
 const ROLE_PRIORITY = [
   "possible_confounder",
@@ -37,10 +37,11 @@ export function groupCoherence(variableIds, similarityEdgeMap) {
   return weights.length ? weights.reduce((s, w) => s + w, 0) / weights.length : 0;
 }
 
-function candidateContext(project, { variables, similarityEdgeMap, linkLookup }) {
+function candidateContext(project, { variables, similarityEdgeMap, linkLookup, rawLinksById }) {
   const outgoing = new Map();
   for (const [key, links] of linkLookup) {
-    if (!links.length) continue;
+    if (!links.some(id => project.finding_decisions?.[id]?.display_status !== "excluded"
+      && isPresentLink(rawLinksById?.get(id)))) continue;
     const separator = key.indexOf("->");
     if (separator < 0) continue;
     const source = key.slice(0, separator), target = key.slice(separator + 2);
@@ -58,9 +59,11 @@ function candidateContext(project, { variables, similarityEdgeMap, linkLookup })
   };
   return {
     iv, dv,
-    hasAnyMapping: (a, b) => {
-      const targets = new Set(b);
-      return a.some(source => [...(outgoing.get(source) || [])].some(target => targets.has(target)));
+    hasAnyMapping: (from, to) => {
+      const [a, b] = [from.group_id, to.group_id].sort((left, right) => left.localeCompare(right));
+      if (normalizeLinkDecision(project.link_decisions?.[edgeKey(a, b)])?.display_status === "excluded") return false;
+      const targets = new Set(to.variable_ids);
+      return from.variable_ids.some(source => [...(outgoing.get(source) || [])].some(target => targets.has(target)));
     },
     groupCoherence: ids => groupCoherence(ids, similarityEdgeMap),
     groupProximity: (g, x, y) => Math.min(
@@ -77,10 +80,10 @@ export function buildCandidateQueue(project, inputs) {
   const queue = [];
   for (const group of project.groups) {
     if (!group.variable_ids?.length || [iv.group_id, dv.group_id].includes(group.group_id)) continue;
-    const cToX = hasAnyMapping(group.variable_ids, iv.variable_ids);
-    const cToY = hasAnyMapping(group.variable_ids, dv.variable_ids);
-    const xToC = hasAnyMapping(iv.variable_ids, group.variable_ids);
-    const yToC = hasAnyMapping(dv.variable_ids, group.variable_ids);
+    const cToX = hasAnyMapping(group, iv);
+    const cToY = hasAnyMapping(group, dv);
+    const xToC = hasAnyMapping(iv, group);
+    const yToC = hasAnyMapping(dv, group);
     const xConnected = cToX || xToC;
     const yConnected = cToY || yToC;
     const roles = [];

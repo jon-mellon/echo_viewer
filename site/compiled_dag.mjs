@@ -119,7 +119,7 @@ export async function validateCompiledArtifact({ publication, manifest, dag, cry
 // `ignorePaperCounts` compares an incrementally updated DAG with a full compile:
 // edges an edit touched deliberately carry no paper keys (see incrementCompiledDag).
 export function dagEquals(left, right, { ignorePaperCounts = false } = {}) {
-  const strip = edges => ignorePaperCounts ? edges.map(({ a_to_b_paper_table_keys, b_to_a_paper_table_keys,
+  const strip = edges => ignorePaperCounts ? edges.map(({ a_to_b_paper_table_keys, b_to_a_paper_table_keys, paper_table_keys_present_only,
     distinct_paper_count, ...rest }) => rest) : edges;
   return JSON.stringify(stableValue({ nodes: left.nodes, edges: strip(left.edges) }))
     === JSON.stringify(stableValue({ nodes: right.nodes, edges: strip(right.edges) }));

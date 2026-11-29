@@ -6,6 +6,7 @@ export const CONFOUNDER_STATUSES = {
   accounted_for_by_design: "Accounted for by design",
   causes_y_only_via_x: "Affects outcome only via cause",
   not_in_minimal_adjustment_set: "Not in minimal adjustment set",
+  insufficient_evidence_of_shared_cause: "Insufficient evidence of a shared cause",
   removed_other: "Other reason",
 };
 
@@ -19,7 +20,7 @@ export const EXCLUSION_STATUSES = {
 export const CONTROL_WARNING = "Controlling for exclusion restriction violations can induce post treatment bias.";
 // These dispositions keep the variable on the map and draw it faded.
 export const LIGHT_STATUSES = new Set(["subsumed_into_iv_definition", "subsumed_into_dv_definition", "explicitly_controlled", "accounted_for_by_design", "not_in_minimal_adjustment_set",
-  "causes_y_only_via_x", "instrument_only_via_x", "variable_only_via_x", "removed_other", "other"]);
+  "causes_y_only_via_x", "insufficient_evidence_of_shared_cause", "instrument_only_via_x", "variable_only_via_x", "removed_other", "other"]);
 
 // A collider biases the estimate only when the analysis conditions on it, so its
 // status records whether it was left out of the model and sample, or was not.
@@ -74,7 +75,7 @@ export function diagnosticStatusRows(project, groupIds, kind = "confounders") {
     const decision = project[field]?.[key] || {};
     return { groupId: id, label: groups.get(id).label || id, key,
       status: Object.hasOwn(statuses, decision.status) || decision.status === "other" ? decision.status : "unaddressed",
-      text: ["other", "removed_other"].includes(decision.status) ? (decision.text || "") : "" };
+      text: ["other", "removed_other", "insufficient_evidence_of_shared_cause"].includes(decision.status) ? (decision.text || "") : "" };
   }).sort((a, b) => a.label.localeCompare(b.label) || a.groupId.localeCompare(b.groupId));
 }
 

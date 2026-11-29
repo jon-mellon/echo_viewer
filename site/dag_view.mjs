@@ -24,6 +24,17 @@ export function presentPaperIds(rawLinkIds, edgeSupportById, rawLinksById = edge
   return papers;
 }
 
+export function directionalPaperKeys(link, forward) {
+  const prefix = forward ? "a_to_b" : "b_to_a";
+  const keys = link[`${prefix}_paper_table_keys`];
+  const raw = link[`${prefix}_raw_link_ids`];
+  const present = link[`${prefix}_present_raw_link_ids`];
+  // Some published graphs counted all claims in the paper keys, including null results.
+  if (!link.paper_table_keys_present_only && Array.isArray(raw) && Array.isArray(present)
+    && raw.length !== present.length) return present.length ? null : [];
+  return Array.isArray(keys) ? keys : null;
+}
+
 /**
  * Papers behind one direction of a link. The aggregated DAG already carries
  * them per direction (distinct papers among its paper/table keys), so nothing
@@ -33,8 +44,8 @@ export function presentPaperIds(rawLinkIds, edgeSupportById, rawLinksById = edge
  */
 export function directionalPaperCounter(edgeSupportById = null, rawLinksById = edgeSupportById) {
   return (link, forward) => {
-    const keys = forward ? link.a_to_b_paper_table_keys : link.b_to_a_paper_table_keys;
-    if (Array.isArray(keys)) return new Set(keys.map(key => String(key).split("::")[0])).size;
+    const keys = directionalPaperKeys(link, forward);
+    if (keys) return new Set(keys.map(key => String(key).split("::")[0])).size;
     if (!edgeSupportById) return 0;
     return presentPaperIds(forward ? link.a_to_b_raw_link_ids : link.b_to_a_raw_link_ids,
       edgeSupportById, rawLinksById).size;

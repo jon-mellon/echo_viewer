@@ -1,6 +1,6 @@
 // Variable definitions are reusable independently of any study assumptions.
 const DECISION_FIELDS = ["confounder_statuses", "collider_statuses", "exclusion_statuses",
-  "link_decisions", "finding_decisions", "finding_reviews"];
+  "link_decisions", "finding_decisions", "finding_reviews", "study_estimate", "study_finding_decisions"];
 const STUDY_FIELDS = [...DECISION_FIELDS, "iv_group_id", "dv_group_id", "instrument_group_id", "decisions", "filters", "project_id"];
 
 export function variableSchema(schema) {

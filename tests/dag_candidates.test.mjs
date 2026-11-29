@@ -7,6 +7,29 @@ const { centroid } = candidates;
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const worldToScreen = (x, y, transform) => ({ x: x * transform.scale + transform.tx, y: y * transform.scale + transform.ty });
 import { rawLinksBetween, pairKey, linkKey } from "../site/dag_link_aggregation.mjs";
+import { fullCompileDag, indexRawLinks } from "../site/compiled_dag.mjs";
+import { directionalPaperCounter } from "../site/dag_view.mjs";
+
+test("candidate roles and supporting paper counts use active present findings", () => {
+  const project = { iv_group_id: "x", dv_group_id: "y", groups: ["x", "y", "k"].map(group_id =>
+    ({ group_id, label: group_id, variable_ids: [group_id] })) };
+  const rows = [
+    { raw_causal_link_id: "kx", source_variable_id: "k", target_variable_id: "x", paper_id: "one" },
+    { raw_causal_link_id: "null", source_variable_id: "k", target_variable_id: "y", paper_id: "two", causal_link_existence: "absent" },
+    { raw_causal_link_id: "ky", source_variable_id: "k", target_variable_id: "y", paper_id: "three" },
+  ];
+  const possible = (links, decisions = {}) => candidates.buildCandidateQueue({ ...project, ...decisions },
+    { ...indexRawLinks(links), variables: new Map(), similarityEdgeMap: new Map() })[0].roles.includes("possible_confounder");
+  assert.equal(possible(rows.slice(0, 2)), false);
+  assert.equal(possible(rows, { finding_decisions: { ky: { display_status: "excluded" } } }), false);
+  assert.equal(possible(rows, { link_decisions: { k__y: { display_status: "excluded" } } }), false);
+  assert.equal(possible(rows), true);
+  const edge = fullCompileDag({ schema: { groups: project.groups }, project, rawLinks: rows }).edges.find(edge => edge.edge_id === "k__y");
+  assert.equal(directionalPaperCounter()(edge, true), 1);
+  assert.deepEqual(edge.a_to_b_raw_link_ids, ["null", "ky"]);
+  const legacy = { ...edge, paper_table_keys_present_only: undefined, a_to_b_paper_table_keys: ["two::t", "three::t"] };
+  assert.equal(directionalPaperCounter(indexRawLinks(rows).rawLinksById)(legacy, true), 1);
+});
 
 test("candidate centroids are reused within a calculation and refreshed after edits", () => {
   const variables = new Map([
