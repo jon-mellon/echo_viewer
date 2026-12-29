@@ -13,6 +13,39 @@ async function completeSetup(page) {
   await chooseAnchors(page, anchors[0], anchors[1]);
 }
 
+test("paper check availability and external warning", async ({ page }) => {
+  let requested = [];
+  await page.route("https://api.evidence.guide/checks/v1/public/identifier-counts?**", async route => {
+    requested = new URL(route.request().url()).searchParams.getAll("id");
+    await route.fulfill({ json: { schema_version: "approved-public-identifier-counts/1", results: [
+      { status: "ok", approved_count: 1 }, { status: "ok", approved_count: 0 },
+    ] }, headers: { "access-control-allow-origin": "*" } });
+  });
+  await page.goto(`${base}/privacy.html`);
+  await page.evaluate(async () => {
+    const { createDagInspectorController } = await import("/dag_inspector_controller.mjs");
+    document.body.innerHTML = '<div id="edge"></div><button id="close"></button><div id="panel"></div>';
+    const edge = { edge_id: "a__b", group_a: "a", group_b: "b", a_to_b_raw_link_ids: ["r1", "r2"], b_to_a_raw_link_ids: [] };
+    const state = { project: { groups: [{ group_id: "a", label: "A", variable_ids: ["v1"] },
+      { group_id: "b", label: "B", variable_ids: ["v2"] }], links: [edge], finding_decisions: {}, link_decisions: {} },
+    selectedEdgeId: edge.edge_id, rawLinksById: new Map(["r1", "r2"].map((id, i) => [id, { raw_causal_link_id: id,
+      paper_id: `10.1234/${i}`, source_variable_id: "v1", target_variable_id: "v2" }])),
+    variableById: new Map([["v1", { concept_label: "Source" }], ["v2", { concept_label: "Target" }]]) };
+    createDagInspectorController({ state, elements: { edgeInspector: document.getElementById("edge"),
+      closeEvidencePane: document.getElementById("close"), provenancePanel: document.getElementById("panel") } }).renderProvenance();
+  });
+  const link = page.getByRole("button", { name: /Paper check available on evidence.guide/ });
+  await expect(link).toHaveCount(1);
+  expect(requested).toEqual(["doi:10.1234/0", "doi:10.1234/1"]);
+  await link.focus();
+  await expect(page.locator(".evidence-check-hint")).toBeVisible();
+  let message = "";
+  page.once("dialog", async dialog => { message = dialog.message(); await dialog.dismiss(); });
+  await link.click();
+  expect(message).toMatch(/does not imply.*problems or errors/);
+  expect(message).toMatch(/external site.*unvetted.*not responsible/s);
+});
+
 for (const corrupt of [false, true]) {
   test(`mobile evidence source loading, corrupt bundle=${corrupt}`, async ({ page, context, browserName }) => {
     test.setTimeout(90000);

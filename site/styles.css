@@ -3946,6 +3946,12 @@ h2 {
 }
 .finding-excluded-label { display: block; color: var(--warn-text); }
 
+.evidence-check-slot:not(:empty) { margin-top: var(--space-1); }
+.evidence-check-link { border: 0; padding: 0; background: none; color: var(--accent); text-align: left; text-decoration: underline; cursor: pointer; font: inherit; }
+.evidence-check-hint-wrap { position: relative; display: inline-block; }
+.evidence-check-hint { display: none; position: absolute; z-index: 10; left: 0; top: 100%; width: 16rem; padding: var(--space-2); color: var(--text); background: var(--surface); border: 1px solid var(--border); }
+.evidence-check-hint-wrap:hover .evidence-check-hint, .evidence-check-hint-wrap:focus-within .evidence-check-hint { display: block; }
+
 /* A menu divider shows only when something visible follows it. */
 .menu-panel .menu-separator:not(:has(~ .menu-item:not([hidden]))) {
   display: none;

@@ -1,4 +1,5 @@
 import { conceptWithUoaHint } from "./concept_text.mjs";
+import { lookupEvidenceChecks, evidenceChecksPage } from "./evidence_checks.mjs";
 import * as inspector from "./dag_inspector.mjs";
 import * as projectOps from "./dag_project.mjs";
 import { h, replaceChildren, safeUrl } from "./dom_builder.mjs";
@@ -15,6 +16,7 @@ export function createDagInspectorController({
   evidenceLoadFailed = () => false, retryEvidence = () => {},
   loadConceptLabels = async () => [],
   loadVisibleLinkEndpoints = async () => [],
+  lookupChecks = lookupEvidenceChecks,
   excludeConcept = () => {},
   restoreConcept = () => {},
 }) {
@@ -317,12 +319,18 @@ export function createDagInspectorController({
     }
     let findingFocusTarget = null;
     const uoaHint = { shown: false };
+    const checkTargets = new Map();
     const renderRow = ({ raw, source, target }) => {
       const doi = isDoi(raw.paper_id) ? raw.paper_id.trim() : null;
       const title = raw.paper_title || raw.paper_id || "";
       const paper = doi
         ? h("a", { href: safeUrl(`https://doi.org/${encodeURIComponent(doi)}`), target: "_blank", rel: "noopener", title: raw.paper_title || doi, textContent: title })
         : document.createTextNode(title);
+      const checkSlot = h("div", { className: "evidence-check-slot" });
+      if (doi && /^10\.\d{4,}\/\S+$/.test(doi)) {
+        if (!checkTargets.has(doi)) checkTargets.set(doi, []);
+        checkTargets.get(doi).push(checkSlot);
+      }
       const cell = (text, className) => h("td", { className, textContent: text });
       const loadedConceptLabel = variableId => state.variableById.get(variableId)?.concept_label
         || state.variableById.get(variableId)?.display_label;
@@ -363,7 +371,7 @@ export function createDagInspectorController({
         }
       });
       if (focusPage?.findingId === id && focusPage.control === "action") findingFocusTarget = action;
-      const row = h("tr", { className: excluded ? "finding-excluded" : "" }, h("td", {}, paper), conceptCell(source.concept, raw.source_variable_id),
+      const row = h("tr", { className: excluded ? "finding-excluded" : "" }, h("td", {}, paper, checkSlot), conceptCell(source.concept, raw.source_variable_id),
         conceptCell(target.concept, raw.target_variable_id),
         cell(raw.causal_link_existence || "present"), cell((raw.identification_strategy || "").replaceAll("_", " ")), cell(raw.target_population || ""),
         h("td", {}, excluded ? h("span", { className: "finding-excluded-label",
@@ -457,6 +465,25 @@ export function createDagInspectorController({
           next) : null);
     };
     replaceChildren(elements.provenancePanel, model.sections.map(renderSection));
+    if (checkTargets.size) {
+      void Promise.resolve().then(() => lookupChecks([...checkTargets.keys()])).then(matches => {
+        for (const doi of matches) {
+          for (const slot of checkTargets.get(doi) || []) {
+            const hint = "A check is available for this paper. Its presence does not imply that the paper contains problems or errors.";
+            const link = h("button", { type: "button", className: "evidence-check-link",
+              textContent: "Paper check available on evidence.guide",
+              attrs: { "aria-label": `Paper check available on evidence.guide. ${hint}` },
+              onclick: () => {
+                if (window.confirm(`${hint}\n\nYou are leaving ECHO for an external site. Its content is unvetted and ECHO is not responsible for it. Continue?`)) {
+                  window.open(evidenceChecksPage(doi), "_blank", "noopener,noreferrer");
+                }
+              } });
+            replaceChildren(slot, h("span", { className: "evidence-check-hint-wrap" }, link,
+              h("span", { className: "evidence-check-hint", ariaHidden: "true", textContent: hint })));
+          }
+        }
+      }).catch(() => {});
+    }
     (findingFocusTarget || pageFocusTarget)?.focus();
   }
 
