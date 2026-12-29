@@ -114,6 +114,41 @@ test("evidence shows complete study details and keeps focus within the paged dir
   } finally { globalThis.document = previousDocument; }
 });
 
+test("paper checks appear on matched rows and require an exit confirmation", async () => {
+  const previousDocument = globalThis.document;
+  const previousWindow = globalThis.window;
+  globalThis.document = { createElement: tagName => new Element(tagName), createTextNode: text => ({ textContent: text }) };
+  const opened = [];
+  let confirmed = false;
+  let warning = "";
+  globalThis.window = { confirm: message => { warning = message; return confirmed; }, open: (...args) => opened.push(args) };
+  try {
+    const edge = { edge_id: "a__b", group_a: "a", group_b: "b", a_to_b_raw_link_ids: ["r1", "r2"], b_to_a_raw_link_ids: [] };
+    const state = { project: { groups: [{ group_id: "a", label: "A", variable_ids: ["v1"] },
+      { group_id: "b", label: "B", variable_ids: ["v2"] }], links: [edge], finding_decisions: {}, link_decisions: {} },
+    selectedEdgeId: edge.edge_id, rawLinksById: new Map(["r1", "r2"].map((id, i) => [id, { raw_causal_link_id: id,
+      paper_id: `10.1234/${i}`, source_variable_id: "v1", target_variable_id: "v2" }])),
+    variableById: new Map([["v1", { concept_label: "Source" }], ["v2", { concept_label: "Target" }]]) };
+    const elements = { edgeInspector: new Element("div"), closeEvidencePane: new Element("button"), provenancePanel: new Element("div") };
+    const controller = createDagInspectorController({ state, elements, lookupChecks: async dois => {
+      assert.deepEqual(dois, ["10.1234/0", "10.1234/1"]); return new Set([dois[0]]);
+    } });
+    controller.renderProvenance();
+    await new Promise(resolve => setImmediate(resolve));
+    const links = elements.provenancePanel.findAll("button").filter(b => b.textContent.includes("Paper check available"));
+    assert.equal(links.length, 1);
+    assert.match(links[0]["aria-label"], /does not imply.*problems or errors/);
+    links[0].click();
+    assert.match(warning, /does not imply.*problems or errors/);
+    assert.match(warning, /external site.*unvetted.*not responsible/s);
+    assert.equal(opened.length, 0);
+    confirmed = true;
+    links[0].click();
+    assert.equal(new URL(opened[0][0]).searchParams.get("value"), "10.1234/0");
+    assert.equal(opened[0][2], "noopener,noreferrer");
+  } finally { globalThis.document = previousDocument; globalThis.window = previousWindow; }
+});
+
 test("tall panels load a bounded larger page and reuse cached labels", async () => {
   const previousDocument = globalThis.document;
   globalThis.document = { createElement: tagName => new Element(tagName) };
